@@ -1,0 +1,1360 @@
+"""Morning Monitor. Run %run market_monitor.py in BQuant. Defaults to mock."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
+import math
+import re
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+
+# ----- User settings --------------------------------------------------------
+MODE = "mock"
+REPORT_DATE = None
+AS_OF = None
+CLOSE_TIME_ET = "17:00"
+EARLY_CLOSE_POLICY = "actual"  # "actual" or "unavailable"
+FIGURE_WIDTH = 800
+PNG_SCALE = 2
+RENDERER = "plotly_mimetype+notebook"
+MOCK_SEED = 372
+MOCK_FINALIZATION_MINUTES = 10
+MOCK_PUBLICATION_SECONDS = 15
+MOCK_ROLL_DATE = "2026-12-10"
+MOCK_ROLL_TIME_ET = "16:00"
+MOCK_WI_HISTORY_DAYS = 3  # Fictional feed coverage, independent of auction and issue.
+ROLL_COLOR = "#AC792D"
+
+# Rolling candidate names only. Extend to other tenors only after verification.
+BENCHMARK_ALIASES = {
+    "10Y": {"CT10 Govt": "current", "CT10A Govt": "current",
+            "CT10B Govt": "old", "CT10C Govt": "double-old", "CT10D Govt": "third-old"},
+}
+# One attested mapping per exact effective snapshot. Include the UTC offset.
+# Example key: ("10Y", "2026-12-10T15:00:00-05:00"). Value: verified CUSIP.
+MANUAL_CUSIPS: dict[tuple[str, str], str] = {}
+
+TZ_TOKYO = ZoneInfo("Asia/Tokyo")
+TZ_NY = ZoneInfo("America/New_York")
+UTC = timezone.utc
+DAY = timedelta(days=1)
+
+TREASURY_TICKERS = {
+    "2Y": "USGG2YR Index", "3Y": "USGG3YR Index", "5Y": "USGG5YR Index",
+    "7Y": "USGG7YR Index", "10Y": "USGG10YR Index",
+    "20Y": "USGG20YR Index", "30Y": "USGG30YR Index",
+}
+TENORS = tuple(TREASURY_TICKERS)
+SECTORS = (
+    "Information Technology", "Communication Services", "Consumer Discretionary",
+    "Financials", "Industrials", "Materials", "Health Care", "Real Estate",
+    "Consumer Staples", "Utilities", "Energy",
+)
+SHORT_NAMES = dict(zip(SECTORS, (
+    "Technology", "Comm. Services", "Discretionary", "Financials", "Industrials",
+    "Materials", "Health Care", "Real Estate", "Staples", "Utilities", "Energy",
+)))
+
+
+@dataclass(frozen=True)
+class Instrument:
+    market: str
+    unit: str  # Change unit. The mock spread level is already in bp.
+    precision: int
+    mock_level: float
+    ticker: str | None = None
+    pricing_source: str | None = None
+
+
+CROSS = {
+    "SPX": Instrument("equity", "%", 2, 6750, "SPX Index"),
+    "NDX": Instrument("equity", "%", 2, 24810),
+    "RTY": Instrument("equity", "%", 2, 2365),
+    "VIX": Instrument("vol", "pt", 2, 17),
+    "MOVE": Instrument("rates", "pt", 2, 79),
+    "DXY": Instrument("fx", "%", 2, 101),
+    "USDJPY": Instrument("fx", "%", 2, 153),
+    "EURUSD": Instrument("fx", "%", 4, 1.15),
+    "WTI": Instrument("oil", "%", 2, 64),
+    "Gold": Instrument("metal", "%", 2, 3910),
+    "CDX IG": Instrument("credit", "bp", 1, 56),
+    "CDX HY": Instrument("credit", "pt", 2, 104),
+}
+SECTOR_INDICES = {s: Instrument("equity", "%", 2, 800 + 90*i)
+                  for i, s in enumerate(SECTORS)}
+ASSETS = {**CROSS, **SECTOR_INDICES}
+# Simulation only. Relative sector weights in SECTORS order, not index data.
+MOCK_SECTOR_WEIGHTS = (33, 10, 10, 14, 8, 2, 10, 2, 6, 2, 3)
+# Illustrative clocks only. No implied settlement convention for Bloomberg.
+MOCK_CLOSE_ET = {
+    "treasury": "17:00", "equity": "16:00", "vol": "16:15", "rates": "17:00",
+    "fx": "17:00", "oil": "14:30", "metal": "13:30", "credit": "16:00",
+}
+CALENDAR_CODES = {
+    "USGG10YR Index": "US", "SPX Index": "#A", "TY1 Comdty": "CB", "USD Curncy": "FD",
+}
+# Add market -> ISO date sets, or market -> {ISO date: HH:MM ET}.
+EXCEPTIONAL_OPEN = {"treasury": {"2026-04-03"}}
+EXCEPTIONAL_CLOSED = {
+    "treasury": {"2026-11-11", "2026-11-26"},
+    "equity": {"2026-04-03", "2026-11-26"},
+}
+EARLY_CLOSE_ET = {
+    "treasury": {"2026-11-27": "14:00"}, "equity": {"2026-11-27": "13:00"},
+}
+# Public S&P 500 price-index identifiers supplied for this monitor. ID, entitlement
+# and historical coverage still need to be checked in the local BQuant session.
+SPX_PRICE_INDICES = {
+    "SPX": "SPX Index",
+    "Information Technology": "S5INFT Index",
+    "Financials": "S5FINL Index",
+    "Health Care": "S5HLTH Index",
+    "Consumer Discretionary": "S5COND Index",
+    "Communication Services": "S5TELS Index",
+    "Industrials": "S5INDU Index",
+    "Consumer Staples": "S5CONS Index",
+    "Energy": "S5ENRS Index",
+    "Real Estate": "S5RLST Index",
+    "Materials": "S5MATR Index",
+    "Utilities": "S5UTIL Index",
+}
+# Daily identifiers only. Calendar, source, quote basis and publication lag
+# require independent confirmation. Generic CDX IDs do not identify roll dates.
+CROSS_ASSET_TICKERS = {
+    "SPX": SPX_PRICE_INDICES["SPX"],
+    "NDX": "NDX Index",
+    "RTY": "RTY Index",  # Russell 2000
+    "VIX": "VIX Index",
+    "MOVE": "MOVE Index",
+    "DXY": "DXY Index",
+    "USDJPY": "USDJPY Curncy",
+    "EURUSD": None,
+    "WTI": "CL1 Comdty",
+    "Gold": "XAU Curncy",
+    "CDX IG": "CDX IG CDSI GEN 5Y Corp",
+    "CDX HY": "CDX HY CDSI GEN 5Y PRC Corp",
+}
+# None means unmapped, never a query for the display name. Keep the live
+# mapping independent from mock IDs to preserve the synthetic data fixtures.
+BLOOMBERG_TICKERS = {**SPX_PRICE_INDICES, **CROSS_ASSET_TICKERS}
+# Market -> (settlement reference, regular session boundary ET). The Treasury
+# boundary determines scheduling only. It is not a USGG pricing assertion.
+MARKET_RULES = {"treasury": ("US", "17:00"), "equity": ("#A", "16:00")}
+
+
+@dataclass(frozen=True)
+class DailyConvention:
+    """Local sign-off on a specific ticker, PX_LAST basis, source and publication lag."""
+    ticker: str
+    pricing_source: str
+    basis: str  # price_index, level, spread_bp or price_points
+    finalization_minutes: int
+    currency: str = "USD"
+    close_type: str = "official close"
+    vintage_verified: bool = False
+
+
+# Add entries only after the checks in BQUANT_CHECKS. The equity rule applies
+# to SPX, NDX, RTY and all 11 sector price indices. Rolling instruments require dated IDs.
+VERIFIED_DAILY: dict[str, DailyConvention] = {}
+
+# Independent published 2026 sessions, used to reconcile settlement exceptions.
+# https://www.sifma.org/resources/general/holiday-schedule/
+# https://www.nyse.com/markets/hours-calendars
+_US_2026 = {"01-01", "01-19", "02-16", "05-25", "06-19", "07-03", "09-07", "11-26", "12-25"}
+TRADING_CLOSED_2026 = {
+    "treasury": _US_2026 | {"10-12", "11-11"},
+    "equity": _US_2026 | {"04-03"},
+}
+TRADING_EARLY_2026 = {
+    "treasury": {"04-03": "12:00", "05-22": "14:00", "07-02": "14:00",
+                 "11-27": "14:00", "12-24": "14:00", "12-31": "14:00"},
+    "equity": {"11-27": "13:00", "12-24": "13:00"},
+}
+
+# Local overrides, resolved to the built-ins below when unset.
+TRADING_CALENDAR_OVERRIDE: Callable | None = None
+DAILY_ADAPTER_OVERRIDE: Callable | None = None
+# No supported BQL call for these remaining feeds has been established.
+ALIAS_ADAPTER: Callable | None = None
+BENCHMARK_ADAPTER: Callable | None = None
+SECURITY_SNAPSHOT_ADAPTER: Callable | None = None
+
+# No live source is enabled by default. Approvals are time-specific.
+SOURCES = {"15:00": "BVN3", "16:00": "BVN4", "17:00": "BGN"}
+VERIFIED_SOURCES = set()  # (effective ET time, source), independently confirmed
+CLOSE_TYPES = dict(equity="official close", vol="index publication",
+                   rates="index publication", fx="fixed snapshot", oil="settlement",
+                   metal="fixed snapshot", credit="evaluated close")
+HEIGHTS = (356, 398)
+MARGINS = [(56, 50, 69, 52), (16, 16, 68, 37)]
+FONT_SIZE = 12
+COLORS = dict(background="#FFFFFF", primary="#243447", current="#183A5A",
+              previous="#B8BFC7", positive="#C64E52", negative="#4278AC",
+              neutral="#A5ADB5", grid="#E8EBEF", secondary_text="#59636D")
+NAVY, WHITE, GREY, GRID = (COLORS[k] for k in ("primary", "background", "secondary_text", "grid"))
+FONT = "Arial, Helvetica, sans-serif"
+
+
+# ----- Session clocks and calendars ----------------------------------------
+def aware(value) -> datetime:
+    stamp = pd.Timestamp(value)
+    if pd.isna(stamp) or stamp.tzinfo is None:
+        raise ValueError("An explicit timezone or UTC offset is required")
+    return stamp.tz_convert("UTC").to_pydatetime(warn=False)
+
+
+def clock(day: date, hhmm: str, zone=TZ_NY) -> datetime:
+    t = time.fromisoformat(hhmm)
+    if hhmm != t.strftime("%H:%M"):
+        raise ValueError("Use HH:MM in 24-hour time")
+    local = datetime.combine(day, t, zone)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        raise ValueError("Ambiguous or nonexistent local time")
+    return local.astimezone(UTC)
+
+
+def et(ts: datetime) -> str:
+    return ts.astimezone(TZ_NY).strftime("%H:%M")
+
+
+def date_text(day: date) -> str:
+    return day.strftime("%d %b %Y").lstrip("0")
+
+
+def nth_weekday(day: date, weekday: int, n: int = 1) -> date:
+    return day + DAY*((weekday-day.weekday()) % 7 + 7*(n-1))
+
+
+def observed(day: date) -> date:
+    return day + DAY*{5: -1, 6: 1}.get(day.weekday(), 0)
+
+
+def good_friday(year: int) -> date:
+    # Gregorian computus
+    a, b, c = year % 19, year // 100, year % 100
+    h = (19*a + b - b//4 - (b-(b+8)//25+1)//3 + 15) % 30
+    k = (32 + 2*(b % 4) + 2*(c//4) - h - c % 4) % 7
+    month, d = divmod(h + k - 7*((a + 11*h + 22*k)//451) + 114, 31)
+    return date(year, month, d+1) - 2*DAY
+
+
+@lru_cache(None)
+def mock_holidays(year: int, market: str) -> tuple[set, dict]:
+    """Illustrative US rules. Neither a historical exchange calendar nor live input."""
+    def md(m, d):
+        return date(year, m, d)
+    thanks = nth_weekday(md(11, 1), 3, 4)
+    friday = good_friday(year)
+    closed = {md(1, 1), observed(md(12, 25))}
+    if md(1, 1).weekday() == 6:
+        closed.add(md(1, 2))
+    early = {}
+    if market == "fx":
+        return closed, early
+    closed.update({thanks, friday, observed(md(7, 4)), nth_weekday(md(1, 1), 0, 3),
+                   nth_weekday(md(2, 1), 0, 3), nth_weekday(md(5, 25), 0),
+                   nth_weekday(md(9, 1), 0)})
+    if year >= 2022:
+        closed.add(observed(md(6, 19)))
+    if market in {"treasury", "rates", "credit"}:
+        closed.update({observed(md(11, 11)), nth_weekday(md(10, 1), 0, 2)})
+        early.update({d: "14:00" for d in (thanks+DAY, md(12, 24), md(12, 31),
+                                          observed(md(7, 4))-DAY, friday-DAY,
+                                          nth_weekday(md(5, 25), 0)-3*DAY)})
+        if year == 2026:  # Time is a mock assumption. Only shortened status was verified.
+            closed.discard(friday)
+            early[friday] = "12:00"
+            early.pop(friday-DAY)
+    else:
+        early.update({d: "13:00" for d in (thanks+DAY, md(12, 24), md(7, 3))})
+    return closed, early
+
+
+@dataclass(frozen=True)
+class Session:
+    day: date
+    close: datetime | None
+    early: bool = False
+    lag_minutes: int = 0
+
+
+def session(market: str, day: date, mode: str, calendars=None) -> Session:
+    key = day.isoformat()
+    if mode == "mock":
+        holidays, early = mock_holidays(day.year, market)
+        hours = early.get(day, MOCK_CLOSE_ET[market])
+        opened = day.weekday() < 5 and day not in holidays
+        short, lag = day in early, MOCK_FINALIZATION_MINUTES
+    else:
+        # Adapter must resolve trading status separately from settlement and observations.
+        opened, hours, short, lag = TRADING_CALENDAR(market, day, calendars)
+        if not isinstance(opened, bool) or not isinstance(short, bool) or lag < 0:
+            raise ValueError("Unverified trading calendar or publication lag")
+    if key in EXCEPTIONAL_OPEN.get(market, ()):
+        opened = True
+    if key in EXCEPTIONAL_CLOSED.get(market, ()):
+        opened = False
+    if key in EARLY_CLOSE_ET.get(market, {}):
+        short, hours = True, EARLY_CLOSE_ET[market][key]
+    return Session(day, clock(day, hours) if opened else None, opened and short, lag)
+
+
+def previous(market: str, day: date, mode: str, calendars=None) -> Session:
+    for n in range(1, 32):
+        s = session(market, day-n*DAY, mode, calendars)
+        if s.close:
+            return s
+    raise ValueError(f"No previous {market} session within 31 days")
+
+
+def completed(as_of: datetime, mode: str, calendars=None) -> date:
+    """Wait for the whole daily report, even for a midday Treasury snapshot."""
+    day = as_of.astimezone(TZ_NY).date()
+    if mode == "bloomberg":
+        # The verified daily range ends at -1d. Without a verified lag, do
+        # not infer same-day finalization from a date row.
+        if not VERIFIED_DAILY or day >= datetime.now(TZ_NY).date():
+            day -= DAY
+    for n in range(32):
+        d = day - n*DAY
+        if mode == "bloomberg":
+            try:
+                anchor = session("treasury", d, mode, calendars)
+            except (KeyError, ValueError):
+                anchor = session("equity", d, mode, calendars)
+                calendars["_errors"]["report_date"] = "Treasury calendar unavailable. Equity anchor used."
+            if not anchor.close or anchor.close + timedelta(minutes=anchor.lag_minutes) > as_of:
+                continue
+            for name, rule in VERIFIED_DAILY.items():
+                if name not in ASSETS or not daily_approval(name, BLOOMBERG_TICKERS.get(name)):
+                    continue
+                try:
+                    s = session(ASSETS[name].market, d, mode, calendars)
+                except (ValueError, KeyError):
+                    continue  # An unsupported market will be marked unavailable.
+                if s.close and s.close + timedelta(minutes=rule.finalization_minutes) > as_of:
+                    break
+            else:
+                return d
+            continue
+        if session("treasury", d, mode, calendars).close:
+            sessions = [session(m, d, mode, calendars) for m in MOCK_CLOSE_ET]
+            if all(not s.close or s.close + timedelta(minutes=s.lag_minutes) <= as_of
+                   for s in sessions):
+                return d
+    raise ValueError("No completed Treasury session within 31 days")
+
+
+def target(s: Session, convention: str, policy: str) -> datetime | None:
+    requested = clock(s.day, convention)
+    if not s.close:
+        return None
+    if requested <= s.close:
+        return requested
+    if not s.early:
+        raise ValueError("Snapshot is outside the configured Treasury session")
+    return s.close if policy == "actual" else None
+
+def bql_ids(tickers) -> str:
+    """Restrict inputs to plain security identifiers, never BQL expressions."""
+    if not tickers or any(not isinstance(t, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9 ._+:/-]{0,95}", t) or t != t.strip() for t in tickers):
+        raise ValueError("Check Bloomberg identifiers")
+    return ", ".join(repr(t) for t in tickers)
+
+
+def fetch_daily_data(bq, tickers=None, start: date | None = None,
+                     end: date | None = None) -> pd.DataFrame:
+    """Use negative relative days only. Match returned DATEs explicitly.
+
+    Padding absorbs differences between the service date and the local clock.
+    No assumption about the timezone or intraday meaning of DATE is needed.
+    """
+    if start and end and start > end:
+        raise ValueError("Invalid daily range")
+    ids = bql_ids(list(TREASURY_TICKERS.values()) if tickers is None else list(tickers))
+    today = datetime.now(UTC).date()
+    first = max(7, (today-start).days+2) if start else 7
+    last = max(1, (today-end).days-2) if end else 1
+    first = max(first, last+1)
+    query = f"get(px_last) for([{ids}]) with(dates=range(-{first}d,-{last}d))"
+    df = bq.execute(query)[0].df()
+    if (df.index.name != "ID" or not df.columns.is_unique or
+            not {"DATE", "CURRENCY", "px_last"} <= set(df.columns) or
+            not pd.api.types.is_datetime64_ns_dtype(df.DATE) or df.DATE.dt.tz is not None
+            or not df.DATE.eq(df.DATE.dt.normalize()).all()):
+        raise ValueError("Unexpected daily schema or session date")
+    if start:
+        df = df[df.DATE >= pd.Timestamp(start)]
+    if end:
+        df = df[df.DATE <= pd.Timestamp(end)]
+    return df.copy()
+
+
+def fetch_calendars(bq, start: date, end: date, errors: dict | None = None) -> dict:
+    """One settlement request per distinct validated code. Retain raw frames for inspection."""
+    import bql
+    ids = bql_ids(CALENDAR_CODES)
+    codes = bq.execute(f"get(calendar_code) for([{ids}])")[0].df()["calendar_code"]
+    frames = {}
+    for ticker, code in CALENDAR_CODES.items():
+        rows = codes.loc[codes.index == ticker]
+        if len(rows) != 1 or pd.isna(rows.iloc[0]) or rows.iloc[0] != code:
+            if errors is None:
+                raise ValueError(f"Calendar code not confirmed for {ticker}")
+            errors[code] = "Calendar code not confirmed"
+            continue
+        if code in frames:
+            continue
+        try:
+            item = bq.data.calendar_non_settlement_dates(
+                calendar_start_date=start.isoformat(), calendar_end_date=end.isoformat(),
+                settlement_calendar_code=code)
+            frames[code] = bq.execute(bql.Request("USD Curncy", item))[0].df()
+        except Exception as exc:
+            if errors is None:
+                raise
+            errors[code] = type(exc).__name__
+    return frames
+
+
+def normalize_calendar(frame: pd.DataFrame, start: date, end: date) -> frozenset[date]:
+    """Accept only unambiguous date columns or date indexes. Never parse IDs as dates."""
+    if start > end or not frame.columns.is_unique:
+        raise ValueError("Invalid calendar range or duplicate fields")
+    fields = [(str(k), frame[k]) for k in frame]
+    for i, name in enumerate(frame.index.names):
+        if name != "ID":
+            fields.append((str(name), pd.Series(frame.index.get_level_values(i))))
+    specific, generic = [], []
+    for name, col in fields:
+        key = re.sub(r"[^a-z]", "", name.lower())
+        if key.startswith(("calendarnonsettlementdate", "nonsettlementdate")):
+            specific.append(col)
+        elif key in {"date", "dates"} or pd.api.types.is_datetime64_any_dtype(col):
+            generic.append(col)
+    candidates = specific or generic
+    if len(candidates) != 1:
+        raise ValueError("Unknown or ambiguous settlement date field")
+    dates = set()
+    for value in candidates[0]:
+        items = value if isinstance(value, (tuple, list, np.ndarray, pd.Series)) else [value]
+        for item in items:
+            if isinstance(item, str) and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", item):
+                raise ValueError("Expected ISO settlement dates")
+            if not isinstance(item, (str, date, np.datetime64)) or pd.isna(item):
+                raise ValueError("Invalid settlement date")
+            ts = pd.Timestamp(item)
+            if ts.tzinfo is not None or ts != ts.normalize() or not start <= ts.date() <= end:
+                raise ValueError("Ambiguous or out-of-range settlement date")
+            dates.add(ts.date())
+    return frozenset(dates)
+
+
+def bloomberg_context(anchor: date, bq=None):
+    if bq is None:
+        import bql
+        bq = bql.Service()
+    start = anchor-62*DAY
+    errors, calendars = {}, {}
+    try:
+        raw = fetch_calendars(bq, start, anchor, errors)
+    except Exception as exc:
+        raw = {}
+        errors["codes"] = type(exc).__name__
+    for code, frame in raw.items():
+        try:
+            calendars[code] = normalize_calendar(frame, start, anchor)
+        except (TypeError, ValueError, OverflowError) as exc:
+            errors[code] = f"Calendar schema rejected ({type(exc).__name__})"
+    calendars["_errors"] = errors
+    return bq, calendars
+
+
+def bloomberg_trading_calendar(market: str, day: date, calendars: dict):
+    """Trading overrides take precedence over settlement and observation calendars."""
+    code, regular = MARKET_RULES[market]
+    key = day.strftime("%m-%d")
+    documented = day.year == 2026 and market in TRADING_CLOSED_2026
+    manual = (day.isoformat() in EXCEPTIONAL_OPEN.get(market, ()) or
+              day.isoformat() in EXCEPTIONAL_CLOSED.get(market, ()))
+    if code not in calendars and not (documented or manual or day.weekday() >= 5):
+        raise ValueError("No usable market calendar")
+    opened = day.weekday() < 5 and day not in calendars.get(code, ())
+    hours = regular
+    if documented:
+        expected = day.weekday() < 5 and key not in TRADING_CLOSED_2026[market]
+        if expected != opened and code in calendars:
+            calendars.setdefault("_errors", {})[f"{market} {day}"] = "Published trading schedule overrides settlement"
+        opened = expected
+        hours = TRADING_EARLY_2026[market].get(key, regular)
+    elif day.weekday() < 5 and not manual:
+        raise ValueError("Trading schedule unverified")
+    return opened, hours, hours != regular, 0
+
+
+def mapping_status(name: str, ticker, mapping: dict) -> str:
+    if not ticker:
+        return "Unmapped"
+    try:
+        bql_ids([ticker])
+    except ValueError:
+        return "Invalid ID"
+    ids = [v.casefold() for v in mapping.values() if isinstance(v, str)]
+    if (ids.count(ticker.casefold()) != 1
+            or ticker.casefold() in {v.casefold() for v in TREASURY_TICKERS.values()}):
+        return "Duplicate ID"
+    if ((name in SECTORS or name in {"SPX", "NDX", "RTY", "VIX", "MOVE", "DXY"})
+            and not ticker.lower().endswith(" index")):
+        return "Check index"
+    if name in {"USDJPY", "EURUSD"} and not ticker.lower().endswith(" curncy"):
+        return "Check ID"
+    if name in {"CDX IG", "CDX HY"} and not ticker.lower().endswith(" corp"):
+        return "Check CDX ID"
+    return ""
+
+
+def daily_batches(bq, mapping: dict, start=None, end=None) -> tuple[pd.DataFrame, dict]:
+    """Split failed batches to prevent one entitlement or identifier poisoning the rest."""
+    frames, status = [], {}
+
+    def query(keys):
+        try:
+            batch = fetch_daily_data(bq, [mapping[k] for k in keys], start, end)
+        except Exception:
+            if len(keys) == 1:
+                status[keys[0]] = "Query failed"
+                return
+            half = len(keys)//2
+            query(keys[:half])
+            query(keys[half:])
+            return
+        for key in keys:
+            part = batch[batch.index.map(str).str.casefold() == mapping[key].casefold()].copy()
+            part.index = pd.Index([mapping[key]] * len(part), name="ID")
+            if part.empty:
+                status[key] = "No rows"
+            elif not pd.api.types.is_numeric_dtype(part.px_last):
+                status[key] = "Bad unit"
+            else:
+                frames.append(part)
+                status[key] = ""
+
+    for name, ticker in mapping.items():
+        status[name] = mapping_status(name, ticker, mapping)
+    active = [k for k in mapping if not status[k]]
+    if active:
+        query(active)
+    empty = pd.DataFrame({"DATE": pd.Series(dtype="datetime64[ns]"), "CURRENCY": [],
+                          "px_last": []}, index=pd.Index([], name="ID"))
+    return (pd.concat(frames) if frames else empty), status
+
+
+def validate_tickers(bq, candidates: dict | None = None, *, check_calendars=False) -> pd.DataFrame:
+    """Local preflight. Return diagnostics only, never observations or inferred approvals."""
+    mapping = dict(BLOOMBERG_TICKERS if candidates is None else candidates)
+    raw, status = daily_batches(bq, mapping)
+    codes = {}
+    valid = [mapping[k] for k, issue in status.items() if not issue]
+    if check_calendars and valid:
+        try:
+            frame = bq.execute(f"get(calendar_code) for([{bql_ids(valid)}])")[0].df()
+            for idx, code in frame["calendar_code"].items():
+                key = idx.casefold()
+                codes[key] = code if key not in codes else "Duplicate"
+        except Exception:
+            codes = {}
+    checks = []
+    for name, ticker in mapping.items():
+        part = raw[raw.index == ticker]
+        issue = status[name]
+        if not issue:
+            if part.DATE.duplicated().any():
+                issue = "Duplicate"
+            elif not np.isfinite(part.px_last.dropna()).any():
+                issue = "No observations"
+            else:
+                issue = "ID returned"
+        row = dict(name=name, ID=ticker, check=issue, rows=len(part),
+                   non_null=int(part.px_last.count()), currency=tuple(part.CURRENCY.dropna().unique()))
+        if check_calendars:
+            row["settlement_code"] = codes.get(str(ticker).casefold(), "Unavailable")
+        checks.append(row)
+    return pd.DataFrame(checks)
+
+
+def bloomberg_daily_data(bq, start, end, as_of):
+    approved = {n:t for n,t in BLOOMBERG_TICKERS.items() if daily_approval(n,t)}
+    if not approved:
+        return pd.DataFrame()
+    raw, issues = daily_batches(bq, approved, start, min(end, as_of.astimezone(TZ_NY).date()))
+    raw.attrs["requests"] = issues
+    return raw
+
+
+# Resolve optional overrides once, after defining the two built-in adapters.
+TRADING_CALENDAR = TRADING_CALENDAR_OVERRIDE or bloomberg_trading_calendar
+DAILY_ADAPTER = DAILY_ADAPTER_OVERRIDE or bloomberg_daily_data
+
+# ----- Historical Treasury security identity --------------------------------
+@dataclass(frozen=True)
+class Benchmark:
+    """An independently verified half-open interval or a single attested instant.
+
+    Auction and issue information is descriptive only. Neither establishes when
+    the security became the benchmark. A reopening can retain the same CUSIP.
+    """
+    tenor: str
+    cusip: str
+    resolution_source: str
+    resolution_status: str
+    isin: str | None = None
+    coupon: float | None = None  # Percentage points
+    maturity_date: date | None = None
+    auction_date: date | None = None
+    issue_date: date | None = None
+    benchmark_effective_from: datetime | None = None
+    benchmark_effective_to: datetime | None = None
+    verified_at: datetime | None = None
+    available_timestamp: datetime | None = None
+    auction_timestamp: datetime | None = None
+
+    def covers(self, at: datetime, as_of: datetime) -> bool:
+        if self.resolution_status not in {"verified", "manual"} or not self.resolution_source.strip():
+            return False
+        if at > as_of or (self.available_timestamp and aware(self.available_timestamp) > as_of):
+            return False
+        start, stop = self.benchmark_effective_from, self.benchmark_effective_to
+        if start is not None and at < aware(start):
+            return False
+        if stop is not None and at >= aware(stop):
+            return False
+        if self.verified_at is not None:
+            return at == aware(self.verified_at)
+        # An undated or open-ended current alias is never historical evidence.
+        return start is not None and stop is not None
+
+    def metadata(self) -> dict:
+        return {k: v.isoformat() if isinstance(v, date) else v for k, v in asdict(self).items()}
+
+
+def cusip_check_digit(body: str) -> str:
+    if not re.fullmatch(r"[0-9A-Z]{8}", body):
+        raise ValueError("Expected an eight-character Treasury CUSIP body")
+    total = 0
+    for i, char in enumerate(body):
+        value = int(char, 36) * (1 + i % 2)
+        total += value//10 + value % 10
+    return str(-total % 10)
+
+
+def checked_cusip(value: str) -> str:
+    code = value.strip().upper()
+    if len(code) != 9 or cusip_check_digit(code[:8]) != code[-1]:
+        raise ValueError("Invalid CUSIP or check digit")
+    return code
+
+
+def manual_mapping(entries: dict) -> dict:
+    result = {}
+    for (tenor, stamp), code in entries.items():
+        key = tenor, aware(stamp)
+        if tenor not in TENORS or key in result:
+            raise ValueError("Invalid tenor or duplicate manual snapshot")
+        result[key] = checked_cusip(code)
+    return result
+
+
+def mock_benchmarks(tenor: str, day: date) -> list[Benchmark]:
+    """Fictional quarterly issues. The archive extends beyond the three aliases."""
+    origin = date.fromisoformat(MOCK_ROLL_DATE)
+    if tenor not in {"2Y", "10Y", "30Y"}:
+        origin += 14*DAY
+    cycle = (day-origin).days//91
+    records = []
+    for serial in range(cycle-4, cycle+1):
+        d = origin + 91*serial*DAY
+        start = clock(d, MOCK_ROLL_TIME_ET)
+        stop = clock(d+91*DAY, MOCK_ROLL_TIME_ET)
+        body = f"M{int(tenor[:-1]):02d}{serial+20000:05d}"
+        auction = d-2*DAY
+        records.append(Benchmark(
+            tenor, body+cusip_check_digit(body), "Synthetic archive", "verified",
+            coupon=3.5 + .125*((serial+TENORS.index(tenor)) % 8),
+            maturity_date=date(d.year+int(tenor[:-1]), d.month, 15),
+            auction_date=auction, auction_timestamp=clock(auction, "13:00"), issue_date=d+5*DAY,
+            benchmark_effective_from=start, benchmark_effective_to=stop))
+    return records
+
+
+def resolve_alias_candidates(tenor: str, as_of: datetime, mode: str, bq=None) -> dict:
+    """Discovery only. An archive must independently establish the historical role."""
+    names = dict(BENCHMARK_ALIASES.get(tenor, {}))
+    if not names:
+        return {}
+    cutoff = aware(as_of)
+    if mode == "mock":
+        archive = mock_benchmarks(tenor, cutoff.astimezone(TZ_NY).date())
+        known = [r for r in archive if r.benchmark_effective_from <= cutoff]
+        ranks = {"current": -1, "old": -2, "double-old": -3, "third-old": -4}
+        return {alias: known[ranks[role]].cusip for alias, role in names.items()}
+    if ALIAS_ADAPTER is None:
+        return {}
+    mapped = ALIAS_ADAPTER(bq, tenor, names, cutoff)
+    return {alias: checked_cusip(code) for alias, code in mapped.items()
+            if alias in names and code}
+
+
+def resolve_historical_benchmark(tenor: str, day: date, at: datetime, *, mode: str,
+                                 as_of: datetime, bq=None, cache=None, overrides=None,
+                                 adapter=None) -> Benchmark | None:
+    """Resolve a NY snapshot. Cache is scoped to one execution and one as-of cutoff.
+
+    The adapter must independently verify dated candidate identities, consulting
+    historical records even when today's aliases no longer cover the date.
+    A point record can confirm identity without asserting a transition time.
+    """
+    at, as_of = aware(at), aware(as_of)
+    if tenor not in TENORS or at.astimezone(TZ_NY).date() != day:
+        raise ValueError("Benchmark tenor or NY session mismatch")
+    if at > as_of:
+        return None
+    manual = (overrides or {}).get((tenor, at))
+    if manual is not None:
+        return Benchmark(tenor, checked_cusip(manual), "Manual CUSIP", "manual", verified_at=at)
+    cache = {} if cache is None else cache
+    key = (mode, tenor, as_of)
+    records, attempted = cache.setdefault(key, ([], set()))
+
+    def matching():
+        return [r for r in records if r.tenor == tenor and r.covers(at, as_of)]
+
+    matches = matching()
+    if not matches and at not in attempted:
+        attempted.add(at)
+        if mode == "mock" and adapter is None:
+            rows = mock_benchmarks(tenor, day)
+        else:
+            loader = adapter or BENCHMARK_ADAPTER
+            if loader is None:
+                return None
+            alias_key = ("candidates", tenor, as_of)
+            if alias_key not in cache:
+                try:
+                    cache[alias_key] = resolve_alias_candidates(tenor, as_of, mode, bq)
+                except Exception:
+                    # Alias discovery is optional. The dated archive is authoritative.
+                    cache[alias_key] = {}
+            rows = loader(bq, tenor, day, at, as_of, dict(cache[alias_key]))
+        for record in rows or ():
+            if not isinstance(record, Benchmark) or record.tenor != tenor:
+                raise ValueError("Invalid benchmark response")
+            if record.resolution_status == "verified":
+                records.append(replace(record, cusip=checked_cusip(record.cusip)))
+        matches = matching()
+    if len({r.cusip for r in matches}) != 1:
+        return None
+    # Conflicting start times cannot justify a timestamped chart marker.
+    selected = matches[0]
+    starts = {r.benchmark_effective_from for r in matches}
+    if len(starts) > 1:
+        selected = replace(selected, benchmark_effective_from=None, verified_at=at)
+    return selected
+
+
+def benchmark_comparison(old: Benchmark | None, new: Benchmark | None,
+                         old_yield: float | None, same_yield: float | None,
+                         latest_yield: float | None, start: datetime, end: datetime) -> dict:
+    """All three changes use percentage-point yield inputs and return basis points."""
+    status = "unknown"
+    if old and new:
+        status = "roll" if old.cusip != new.cusip else "unchanged"
+    transition = None
+    if status == "roll" and new.benchmark_effective_from is not None:
+        ts = aware(new.benchmark_effective_from)
+        if start < ts <= end:
+            transition = ts.isoformat()
+    same = benchmark = effect = None
+    if new and latest_yield is not None:
+        if same_yield is not None:
+            same = bp(latest_yield, same_yield)
+        if old and old_yield is not None:
+            benchmark = bp(latest_yield, old_yield)
+        if same is not None and benchmark is not None:
+            effect = benchmark-same
+    return dict(previous=old.metadata() if old else None, current=new.metadata() if new else None,
+                roll_status=status, transition_timestamp=transition, same_security_change_bp=same,
+                benchmark_change_bp=benchmark, roll_effect_bp=effect)
+
+
+# ----- Synthetic feeds ------------------------------------------------------
+def rng(day: date, stream: int = 0) -> np.random.Generator:
+    return np.random.default_rng([MOCK_SEED, day.toordinal(), stream])
+
+
+def synthetic_daily(start: date, end: date) -> pd.DataFrame:
+    """Raw ID-indexed BQL-shaped fixture, including NaN dates and holiday prints."""
+    rows = []
+    for stamp in pd.date_range(start, end):
+        d = stamp.date()
+        draws = rng(d, 1).normal(size=len(ASSETS)+1)
+        # Use a synthetic basket so the headline and its constituents co-move.
+        order = list(ASSETS)
+        shocks = dict(zip(order, draws[1:]))
+        shocks["SPX"] = np.average([shocks[t] for t in SECTORS], weights=MOCK_SECTOR_WEIGHTS)
+        if "NDX" in shocks:
+            shocks["NDX"] = .7*shocks[SECTORS[0]] + .3*shocks["NDX"]
+        for name, spec in ASSETS.items():
+            risk = draws[0] if spec.market == "equity" else 0
+            scale = {"fx": .003, "vol": .055, "rates": .027, "oil": .014,
+                     "metal": .009}.get(spec.market, .006)
+            level = spec.mock_level*(1 + scale*(shocks[name] + .65*risk))
+            if not session(spec.market, d, "mock").close:
+                level = np.nan
+            rows.append((spec.ticker or name, stamp, "USD", level))
+    return pd.DataFrame(rows, columns=["ID", "DATE", "CURRENCY", "px_last"]).set_index("ID")
+
+def daily_approval(name: str, ticker: str) -> DailyConvention | None:
+    """Check sign-off against the current mapping and the financial calculation."""
+    convention = VERIFIED_DAILY.get(name)
+    if not convention or convention.ticker != ticker:
+        return None
+    basis = {"CDX IG": "spread_bp", "CDX HY": "price_points"}.get(name, "level")
+    if name in SECTORS or name in {"SPX", "NDX", "RTY"}:
+        basis = "price_index"
+    if (convention.basis != basis or not isinstance(convention.pricing_source, str)
+            or not convention.pricing_source.strip() or not ticker
+            or convention.close_type != CLOSE_TYPES[ASSETS[name].market]
+            or not isinstance(convention.finalization_minutes, int)
+            or convention.finalization_minutes < 0):
+        return None
+    return convention
+
+
+def bp(latest, prior):
+    return (latest-prior)*100
+
+
+def daily_change(latest: float, prior: float, unit: str) -> float:
+    if unit == "%":
+        if prior <= 0:
+            raise ValueError("Nonpositive return denominator")
+        return (latest/prior-1)*100
+    if unit in {"bp", "pt"}:
+        return latest-prior
+    raise ValueError("Unknown daily change unit")
+# ----- Plotly design system -------------------------------------------------
+def direction(v: float | None, text=False) -> str:
+    if v is None or v == 0:
+        return COLORS["neutral"]
+    return COLORS[("positive" if v > 0 else "negative")]
+
+
+def signed(value: float, digits=1) -> str:
+    shown = round(float(value), digits)
+    if not shown:
+        return f"{0:.{digits}f}"
+    return f"{shown:+.{digits}f}".replace("-", "−")
+
+
+def note(fig, x, y, text, dx=0, dy=0, size=11, color=GREY, anchor="left", **kwargs):
+    fig.add_annotation(x=x, y=y, xref="paper", yref="paper", text=text,
+                       xanchor=anchor, yanchor="middle", xshift=dx, yshift=dy,
+                       showarrow=False, borderpad=0, font=dict(size=size, color=color), **kwargs)
+
+
+def curve_label_shifts(lines: np.ndarray, i: int, bar: float, height: int,
+                       spacing: float) -> tuple[float, float]:
+    """Place both labels in screen pixels, accounting for nearby sloping segments."""
+    # Measure from the plot bottom. Reserve half the text width on either side
+    # of each marker so a steep segment cannot cut through a number.
+    centers = np.arange(10, height-9)
+    clear = np.ones(len(centers), dtype=bool)
+    for line in lines:
+        if not np.isfinite(line[i]):
+            continue
+        edges = line[i] + (line[max(i-1, 0):i+2] - line[i]) * (19 / spacing)
+        clear &= (centers < np.nanmin(edges)-10) | (centers > np.nanmax(edges)+10)
+    centers = centers[clear]
+    rate = lines[0, i]
+    outward = 1 if bar >= height/2 else -1
+    # Prefer the yield above its marker and the change just outside the bar.
+    # Let either label switch sides when the endpoints approach each other.
+    def cost(origin, side, offset, flip_penalty):
+        delta = (centers-origin)*side
+        return np.abs(np.abs(delta)-offset) + flip_penalty*(delta < 0)
+
+    on_bar = (centers > min(height/2, bar)-8) & (centers < max(height/2, bar)+8)
+    rate_cost = cost(rate, 1, 14, 5) + 8*on_bar
+    score = rate_cost[:, None] + cost(bar, outward, 12, 12)[None, :]
+    score[:, np.abs(centers-bar) < 10] = np.inf
+    score[np.abs(centers[:, None]-centers) < 19] = np.inf
+    y, b = np.unravel_index(score.argmin(), score.shape)
+    return float(centers[y]-rate), float(centers[b]-bar)
+
+
+# ----- Rendering ------------------------------------------------------------
+def export_config(fig: go.Figure, scale: float = PNG_SCALE) -> dict:
+    return dict(displayModeBar=True, displaylogo=False, responsive=False,
+                modeBarButtonsToRemove=["select2d", "lasso2d", "autoScale2d", "resetScale2d"],
+                toImageButtonOptions=dict(format="png", filename=fig.layout.meta["filename"],
+                                          width=fig.layout.width, height=fig.layout.height, scale=scale))
+
+
+
+BQUANT_CHECKS = """
+Run only in BQuant. Keep results local.
+import bql
+bq = bql.Service()
+q = "get(id_cusip) for(['CT10 Govt','CT10A Govt','CT10B Govt','CT10C Govt','CT10D Govt'])"
+print(bq.execute(q)[0].df().dtypes)
+print(fetch_daily_data(bq).dtypes)
+print(validate_tickers(bq, SPX_PRICE_INDICES))
+help(bq.data.yield_)
+
+1. Confirm historical generic mapping for every tenor at the requested instant.
+2. Round-trip each fixed CUSIP. Current CT aliases identify candidates only.
+3. Validate exact roll timestamps across auctions and same-ID reopenings.
+4. Verify historical individual yield(yield_type=YTM, side=Mid, pricing_source=...)
+   syntax, percentage scale, settlement basis and publication vintages locally.
+5. Establish BVN3 historical observation and release at 15:00 ET.
+6. Establish BVN4 historical observation and release at 16:00 ET.
+7. BGN at 17:00 is provisional. Confirm timestamp, methodology and DST.
+8. Check when-issued history and both securities on both sides of rolls.
+9. Confirm each daily close type, time, source, currency and vintage. Verify EURUSD.
+10. Verify IG spread bp, HY price points, dated CDX series and WTI contracts.
+11. Confirm all eleven sector IDs are price indices with official SPX dates.
+12. Reconcile trading versus settlement calendars, early closes and publication lags.
+Only then configure adapters, VERIFIED_DAILY and VERIFIED_SOURCES.
+"""
+
+
+def yield_percent(value, unit):
+    if unit not in ("percent", "decimal") or not math.isfinite(value):
+        raise ValueError("Unknown yield unit or nonfinite value")
+    result = float(value)*(100 if unit == "decimal" else 1)
+    if not math.isfinite(result):
+        raise ValueError("Yield overflow")
+    return result
+
+
+def validate(row, at, cutoff, source, basis, currency, security=None):
+    """Check a normalized observation against one exact requested instant."""
+    if not at:
+        return "MISSING"
+    if at > cutoff:
+        return "PENDING"
+    if not row:
+        return "MISSING"
+    try:
+        t = aware(row["observation_timestamp"])
+        pub = aware(row["available_timestamp"])
+        if t > cutoff or pub > cutoff:
+            return "PENDING"
+        if t < at:
+            return "STALE"
+        if t != at or pub < t or row["observation_date"] != at.astimezone(TZ_NY).date().isoformat():
+            return "INVALID"
+        if security and (row["cusip"] != security or row["security_id"] != security):
+            return "INVALID"
+        if not source or row["pricing_source"] != source or row["quotation_type"] != basis:
+            return "UNVERIFIED"
+        if row["currency"] != currency:
+            return "INVALID"
+        if row["value"] is None or pd.isna(row["value"]):
+            return "MISSING"
+        if not math.isfinite(row["value"]):
+            return "INVALID"
+        if security:
+            yield_percent(row["value"], row["unit"])
+        return "VALID"
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return "INVALID"
+
+
+def treasury_observation(bq, s, at, cutoff, mode, bond, convention):
+    """Local adapter returns one dict per actual observation, never an as-of fill."""
+    source = SOURCES.get(convention)
+    ident = bond.cusip if bond else None
+    info = dict(instrument=bond.tenor if bond else None, security_id=ident, cusip=ident,
+                observation_date=s.day.isoformat(), requested_cutoff=clock(s.day, convention).isoformat(),
+                effective_cutoff=at.isoformat() if at else None, pricing_source=source,
+                value=None, validation_status="UNVERIFIED")
+    if not at or not s.close:
+        info["validation_status"] = "MISSING"
+        return info
+    if at > cutoff:
+        info["validation_status"] = "PENDING"
+        return info
+    if not bond:
+        return info
+    try:
+        if mode == "mock":
+            known = next((x for x in mock_benchmarks(bond.tenor, s.day+91*DAY)
+                          if x.cusip == ident), None)
+            if not known or at < known.benchmark_effective_from - MOCK_WI_HISTORY_DAYS*DAY:
+                info["validation_status"] = "MISSING"
+                return info
+            i = TENORS.index(bond.tenor)
+            gen = rng(s.day, int(et(at).replace(":", "")))
+            level = [3.61, 3.65, 3.76, 3.85, 4.04, 4.42, 4.55][i]
+            value = level + gen.normal(0, .016) + gen.normal(0, .032, 7)[i]
+            value -= (int(ident[3:8]) % 2)*(.014 + gen.normal(0, .003))
+            row = dict(info, value=round(value, 5), observation_timestamp=at.isoformat(),
+                       available_timestamp=(at+timedelta(seconds=MOCK_PUBLICATION_SECONDS)).isoformat(),
+                       quotation_type="mid YTM", unit="percent", currency="USD")
+        else:
+            if not SECURITY_SNAPSHOT_ADAPTER or (et(at), source) not in VERIFIED_SOURCES:
+                return info
+            rows = list(SECURITY_SNAPSHOT_ADAPTER(bq, ident, at, cutoff, source))
+            if len(rows) != 1:
+                info["validation_status"] = "INVALID" if rows else "MISSING"
+                return info
+            row = rows[0]
+        status = validate(row, at, cutoff, source, "mid YTM", "USD", ident)
+        info["validation_status"] = status
+        if status == "VALID":
+            info.update(observation_timestamp=aware(row["observation_timestamp"]).isoformat(),
+                        available_timestamp=aware(row["available_timestamp"]).isoformat(),
+                        value=yield_percent(row["value"], row["unit"]), unit="percent",
+                        quotation_type="mid YTM", currency="USD")
+    except Exception as exc:
+        if mode == "mock":
+            raise
+        info.update(validation_status="INVALID", error=type(exc).__name__)
+    return info
+
+
+def treasury(day, cutoff, mode, bq, calendars, convention, overrides):
+    sessions = [session("treasury", day, mode, calendars),
+                previous("treasury", day, mode, calendars)]
+    times = [target(s, convention, EARLY_CLOSE_POLICY) for s in sessions]
+    cache, rows, comparisons = {}, [], {}
+    identities = {}
+    for tenor in TENORS:
+        def identity(s, at):
+            if not at or at > cutoff:
+                return None
+            try:
+                return resolve_historical_benchmark(tenor, s.day, at, mode=mode, as_of=cutoff,
+                                                    cache=cache, bq=bq, overrides=overrides)
+            except Exception as exc:
+                if mode == "mock":
+                    raise
+                calendars["_errors"][tenor] = type(exc).__name__
+                return None
+        new, old = [identity(s, t) for s, t in zip(sessions, times)]
+        for bond in (new, old):
+            if bond and identities.setdefault(bond.cusip, tenor) != tenor:
+                raise ValueError("CUSIP assigned to multiple tenors")
+        roll = bool(new and old and new.cusip != old.cusip)
+        pair = []
+        for role, bond in ([("Old", old), ("New", new)] if roll else [("", new)]):
+            current, prior = [treasury_observation(bq, s, t, cutoff, mode, bond, convention)
+                              for s, t in zip(sessions, times)]
+            delta = None
+            if current["value"] is not None and prior["value"] is not None:
+                if current["cusip"] == prior["cusip"] and current["pricing_source"] == prior["pricing_source"]:
+                    delta = bp(current["value"], prior["value"])
+            for observation in (current, prior):
+                observation["instrument"] = tenor
+            item = dict(tenor=tenor, role=role, current=current, prior=prior, change=delta,
+                        generic=TREASURY_TICKERS[tenor], roll=roll)
+            rows.append(item)
+            pair.append(item)
+        comparisons[tenor] = benchmark_comparison(old, new, pair[0]["prior"]["value"] if old else None,
+            pair[-1]["prior"]["value"], pair[-1]["current"]["value"], times[1], times[0])
+    return rows, comparisons, sessions, times
+
+
+def asset_results(raw, day, cutoff, mode, calendars):
+    values = {}
+    for name, spec in ASSETS.items():
+        ticker = (spec.ticker or name) if mode == "mock" else BLOOMBERG_TICKERS[name]
+        entry = values[name] = dict(instrument=name, ticker=ticker, unit=spec.unit, change=None,
+                                    observations=[], validation_status="UNVERIFIED")
+        rule = daily_approval(name, ticker) if mode == "bloomberg" else None
+        if mode == "bloomberg" and (not rule or mapping_status(name, ticker, BLOOMBERG_TICKERS)):
+            continue
+        source = rule.pricing_source if rule else "Synthetic"
+        currency = rule.currency if rule else "USD"
+        basis = {"CDX IG": "spread_bp", "CDX HY": "price_points"}.get(name, "level")
+        if spec.market == "equity":
+            basis = "price_index"
+        try:
+            sessions = (session(spec.market, day, mode, calendars),
+                        previous(spec.market, day, mode, calendars))
+            for s in sessions:
+                at = s.close
+                status = "MISSING"
+                if not at:
+                    entry["closed"] = True
+                elif at > cutoff:
+                    status = "PENDING"
+                elif not raw.empty:
+                    group = raw.loc[(raw.index == ticker) & (raw.DATE == pd.Timestamp(s.day))]
+                    if len(group) > 1:
+                        status = "INVALID"
+                    elif len(group):
+                        x = next(group.itertuples(index=False))._asdict()
+                        contract = x.get("contract", ticker)
+                        if rule and spec.market in ("oil", "credit") and (
+                                pd.isna(contract) or not str(contract).strip() or contract == ticker):
+                            entry["validation_status"] = "UNVERIFIED"
+                            break
+                        pub = x.get("available_timestamp")
+                        if pd.isna(pub):
+                            if rule and not rule.vintage_verified:
+                                entry["validation_status"] = "UNVERIFIED"
+                                break
+                            lag = rule.finalization_minutes if rule else s.lag_minutes
+                            pub = at+timedelta(minutes=lag)
+                        row = dict(instrument=name, security_id=contract, observation_date=s.day.isoformat(),
+                                   observation_timestamp=x.get("observation_timestamp", at),
+                                   requested_cutoff=at.isoformat(), available_timestamp=pub,
+                                   quotation_type=x.get("quotation_type", basis), currency=x["CURRENCY"],
+                                   close_type=CLOSE_TYPES[spec.market], unit=basis,
+                                   pricing_source=x.get("pricing_source", source), value=x["px_last"])
+                        status = validate(row, at, cutoff, source, basis, currency)
+                        if status == "VALID":
+                            row.update(validation_status=status, value=float(row["value"]),
+                                       observation_timestamp=aware(row["observation_timestamp"]).isoformat(),
+                                       available_timestamp=aware(pub).isoformat())
+                            entry["observations"].append(row)
+                entry["validation_status"] = status
+                if status != "VALID":
+                    break
+            if len(entry["observations"]) == 2:
+                a, b = entry["observations"]
+                if a["security_id"] != b["security_id"]:
+                    entry["validation_status"] = "INVALID"
+                else:
+                    entry["change"] = daily_change(a["value"], b["value"], spec.unit)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            entry["validation_status"] = "INVALID" if mode == "mock" or spec.market in MARKET_RULES else "UNVERIFIED"
+    return values
+
+
+def style(fig, index, day, mode, width, title, detail):
+    l, r, t, b = MARGINS[index]
+    fig.update_layout(template="none", width=width, height=HEIGHTS[index], showlegend=False,
+                      margin=dict(l=l, r=r, t=t, b=b, autoexpand=False),
+                      paper_bgcolor=WHITE, plot_bgcolor=WHITE,
+                      font=dict(family=FONT, size=FONT_SIZE, color=NAVY))
+    note(fig, 0, 1, "<b>"+title+"</b>", 15-l, t-20, 17, NAVY)
+    note(fig, 1, 1, date_text(day)+detail, r-34, t-20, 12, GREY, "right")
+    note(fig, 0, 0, "Illustrative data" if mode == "mock" else "Bloomberg",
+         15-l, 13-b, 11)
+    fig.update_xaxes(fixedrange=True, showgrid=False, zeroline=False)
+    fig.update_yaxes(fixedrange=True, gridcolor=GRID, zeroline=False)
+
+
+def curve_figure(data, day, mode, width, convention):
+    rows, benchmarks, sessions, times = data
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    source = SOURCES[convention]
+    detail = "   ·   "+convention+" ET   ·   "+source
+    if times[0] and et(times[0]) != convention:
+        detail = "   ·   "+et(times[0])+" ET early   ·   "+convention+" "+source+" requested"
+    if source == "BGN" and (convention, source) not in VERIFIED_SOURCES:
+        detail += " (provisional)"
+    style(fig, 0, day, mode, width, "US Treasury Yield Curve", detail)
+    labels = [r["tenor"]+("<br>"+r["role"] if r["role"] else "") for r in rows]
+    xs = list(range(len(rows)))
+    lines = np.array([[r[k]["value"] for r in rows] for k in ("current", "prior")], dtype=float)
+    moves = [r["change"] for r in rows]
+    finite = lines[np.isfinite(lines)]
+    low, high = (finite.min(), finite.max()) if finite.size else (0, 1)
+    mid, half = (low+high)/2, max(.04, (high-low)*.69)
+    cap = max([.5]+[abs(x)*1.36 for x in moves if x is not None])
+    fig.update_xaxes(domain=[0, 1], range=[-.5, len(rows)-.5], tickvals=xs, ticktext=labels,
+                     tickangle=0, tickfont=dict(size=11))
+    fig.update_yaxes(range=[mid-half, mid+half], tickformat=".2f", ticksuffix="%",
+                     nticks=6, showgrid=True, secondary_y=False)
+    fig.update_yaxes(range=[-cap, cap], ticksuffix=" bp", nticks=6, showgrid=False,
+                     overlaying="y", side="right", secondary_y=True)
+    fig.add_shape(type="line", xref="paper", yref="y2", x0=0, x1=1, y0=0, y1=0,
+                  line=dict(color=GREY, dash="dash", width=1), layer="below")
+    fig.add_trace(go.Bar(x=xs, y=moves, width=.48, opacity=.68, zorder=0,
+                         marker_color=[direction(v) for v in moves], name="Change (bp)",
+                         showlegend=False, hoverinfo="skip"), secondary_y=True)
+    for i in (1, 0):
+        s = sessions[i]
+        label = s.day.strftime("%d %b")+"  "+(et(times[i])+" ET" if times[i] else "closed")
+        if s.early:
+            label += " (early)"
+        fig.add_trace(go.Scatter(x=xs, y=lines[i], mode="lines" if i else "lines+markers",
+                                 name=label, legendrank=i, marker_size=6, zorder=2-i,
+                                 line=dict(color=COLORS["previous" if i else "current"],
+                                           width=1.6 if i else 2, dash="dash" if i else "solid"),
+                                 connectgaps=False, hoverinfo="skip"), secondary_y=False)
+    fig.update_layout(showlegend=True, legend=dict(x=0, y=1.02, orientation="h", yanchor="bottom",
+                                                  font_size=11), meta=dict(rows=rows, benchmarks=benchmarks))
+    note(fig, 1, 1, "Yield (%)    /    Change (bp)", dy=17, anchor="right")
+    height = HEIGHTS[0]-sum(MARGINS[0][2:])
+    pixels = (1+(lines-mid)/half)*height/2
+    for i, v in enumerate(moves):
+        if np.isfinite(lines[0, i]):
+            bar = (1+(v or 0)/cap)*height/2
+            dy, db = curve_label_shifts(pixels, i, bar, height, (width-106)/len(rows))
+            fig.add_annotation(x=i, y=lines[0, i], yshift=dy, text=f"<b>{lines[0,i]:.3f}%</b>",
+                               bgcolor="rgba(255,255,255,.91)", borderpad=0, showarrow=False,
+                               font=dict(size=11, color=NAVY))
+        else:
+            db = 12
+        fig.add_annotation(x=i, y=v or 0, yref="y2", text=signed(v)+"bp" if v is not None else "N/A",
+                           yshift=db, showarrow=False, bgcolor="rgba(255,255,255,.93)", borderpad=0,
+                           font=dict(size=11, color=direction(v) if v else GREY))
+    rolls = [t for t, rec in benchmarks.items() if rec["roll_status"] == "roll"]
+    notes = []
+    if rolls:
+        notes.append("Benchmark roll · "+", ".join(rolls)+" · same-CUSIP changes")
+    if not sessions[0].close:
+        notes.append("Treasury market closed")
+    elif any(v is None for v in moves):
+        states = {r[k]["validation_status"] for r in rows for k in ("current", "prior")}
+        notes.append("N/A · "+", ".join(sorted(states-{"VALID"})).lower())
+    if sessions[0].close and any(x["roll_status"] == "unknown" for x in benchmarks.values()):
+        notes.append("Roll status unknown")
+    if any(rec["current"] and rec["current"]["resolution_status"] == "manual" for rec in benchmarks.values()):
+        notes.append("Manual ID")
+    note(fig, 1, 0, "    /    ".join(notes), 32, -39, 10, ROLL_COLOR if rolls else GREY, "right")
+    return fig
+
+
+def cross_figure(values, day, mode, width):
+    fig = go.Figure()
+    style(fig, 1, day, mode, width, "Cross Asset", "")
+    note(fig, .51, 1, "<b>S&P 500 Sectors</b>", dy=48, size=17, color=NAVY)
+    note(fig, 0, 1, "Daily change   ·   Separate scales by unit", dy=18)
+    sectors = sorted(SECTORS, key=lambda k: values[k]["change"] if values[k]["change"] is not None
+                     else -math.inf, reverse=True)
+    spx = values["SPX"]["change"]
+    note(fig, .51, 1, "S&P 500   "+(signed(spx, 2)+"%" if spx is not None else "N/A")
+         +"   ·   dashed reference" if spx is not None else "S&P 500   N/A", dy=18)
+    fig.update_layout(meta=dict(assets=values, sector_order=sectors, spx_return=spx),
+                      barmode="overlay", yaxis=dict(range=[0, 1], visible=False, fixedrange=True))
+    fig.add_shape(type="line", xref="paper", x0=.484, x1=.484, y0=0, y1=1,
+                  line=dict(color=GRID, width=1))
+    groups = [[k for k in CROSS if CROSS[k].unit == "%"], ["VIX", "MOVE"],
+              ["CDX IG"], ["CDX HY"], sectors]
+    scales = []
+    for j, group in enumerate(groups):
+        right = j == 4
+        domain = [.665, .91] if right else [.118, .375]
+        axis = "x"+(str(j+1) if j else "")
+        changes = [values[k]["change"] for k in group]
+        cap = max([[1, 3, 5, 2, 1][j]]+[abs(v) for v in changes if v is not None]+([abs(spx)] if right and spx else []))*1.09
+        if not right:
+            scales.append(f"±{cap:.2f}"+ASSETS[group[0]].unit)
+        fig.update_layout(**{"xaxis"+axis[1:]:dict(domain=domain, range=[-cap, cap],
+                                                    visible=False, fixedrange=True,
+                                                    overlaying="x" if 0 < j < 4 else None)})
+        ys = []
+        for k, v in zip(group, changes):
+            i = sectors.index(k) if right else list(CROSS).index(k)
+            y = 1-(i+.5)/(11 if right else 12)
+            ys.append(y)
+            note(fig, .51 if right else 0, y, SHORT_NAMES.get(k, k), size=12, color=NAVY)
+            unit = ASSETS[k].unit
+            label = signed(v, 1 if unit == "bp" else 2)+unit if v is not None else "N/A"
+            note(fig, 1 if right else .465, y, label, size=12, anchor="right",
+                 color=direction(v) if v else GREY)
+        fig.add_trace(go.Bar(x=changes, y=ys, xaxis=axis, orientation="h", width=.043,
+                             name=group[0] if not right else "Sectors", hoverinfo="skip",
+                             marker_color=[direction(v) for v in changes]))
+    for x in (.2465, .7875):
+        fig.add_shape(type="line", xref="paper", x0=x, x1=x, y0=0, y1=1,
+                      line=dict(color=COLORS["neutral"], width=1))
+    if spx is not None:
+        fig.add_shape(type="line", xref="x5", x0=spx, x1=spx, y0=0, y1=1,
+                      line=dict(color=GREY, width=1.3, dash="dash"))
+    for i in (3, 5, 8, 10):
+        fig.add_shape(type="line", xref="paper", x0=0, x1=.465, y0=1-i/12, y1=1-i/12,
+                      line=dict(color=GRID, width=1))
+    missing = sum(v["change"] is None for v in values.values())
+    detail = "Scales   " + "   ·   ".join(scales[:2]+["IG "+scales[2], "HY "+scales[3]])
+    if missing:
+        detail = f"{missing} N/A · closed, pending or unverified   /   IG spread · HY price"
+    note(fig, 1, 0, detail, dy=-23, size=11, anchor="right")
+    return fig
+
+
+def main(report_date=REPORT_DATE, close_time_et=CLOSE_TIME_ET, *, mode=MODE, as_of=AS_OF,
+         show=True, figure_width=FIGURE_WIDTH, manual_cusips=None):
+    """Return (Treasury curve, cross asset and sectors). Never send or persist data."""
+    if mode not in {"mock", "bloomberg"} or close_time_et not in SOURCES or figure_width < 800:
+        raise ValueError("Check mode, configured Treasury cutoff and width (minimum 800)")
+    now = datetime.now(UTC)
+    cutoff = min(now, aware(as_of)) if as_of is not None else now
+    day = date.fromisoformat(str(report_date)) if report_date is not None else None
+    bq, calendars = (None, {"_errors": {}})
+    if mode == "bloomberg":
+        bq, calendars = bloomberg_context(day or cutoff.astimezone(TZ_NY).date())
+    day = day or completed(cutoff, mode, calendars)
+    overrides = manual_mapping(MANUAL_CUSIPS if manual_cusips is None else manual_cusips)
+    try:
+        data = treasury(day, cutoff, mode, bq, calendars, close_time_et, overrides)
+        curve = curve_figure(data, day, mode, figure_width, close_time_et)
+    except (ValueError, KeyError) as exc:
+        if mode == "mock":
+            raise
+        calendars["_errors"]["treasury"] = type(exc).__name__
+        curve = go.Figure()
+        style(curve, 0, day, mode, figure_width, "US Treasury Yield Curve", " · "+close_time_et+" ET")
+        note(curve, .5, .5, "N/A · Treasury calendar or identity unverified", anchor="center")
+    if mode == "mock":
+        raw = synthetic_daily(min(previous(m, day, mode).day for m in MOCK_CLOSE_ET), day)
+    else:
+        try:
+            raw = DAILY_ADAPTER(bq, day-31*DAY, day, cutoff)
+        except Exception as exc:
+            calendars["_errors"]["daily"] = type(exc).__name__
+            raw = pd.DataFrame()
+    values = asset_results(raw, day, cutoff, mode, calendars)
+    cross = cross_figure(values, day, mode, figure_width)
+    cross.layout.meta["requests"] = raw.attrs.get("requests", {})
+    for fig, name in [(curve, "Treasury_"+close_time_et.replace(":", "")), (cross, "Cross_Asset_Sectors")]:
+        meta = dict(fig.layout.meta or {})
+        meta.update(mode=mode, report_date=day.isoformat(), as_of=cutoff.isoformat(),
+                    as_of_jst=cutoff.astimezone(TZ_TOKYO).isoformat(), issues=calendars["_errors"],
+                    filename=f"{name}_{day:%Y%m%d}")
+        fig.update_layout(meta=meta)
+        if show:
+            fig.show(renderer=RENDERER, config=export_config(fig))
+    return curve, cross
+
+
+
+def run_self_tests():
+    """Quick standalone smoke checks. No BQL or external files required."""
+    curve, cross = main("2026-12-10", "17:00", mode="mock", show=False)
+    rows = curve.layout.meta["rows"]
+    checks = [
+        len(rows) == 10,
+        all(r["current"]["cusip"] == r["prior"]["cusip"] for r in rows),
+        all(math.isclose(r["change"], bp(r["current"]["value"], r["prior"]["value"])) for r in rows),
+        curve.layout.yaxis2.overlaying == "y",
+        len(cross.layout.meta["sector_order"]) == 11,
+        previous("treasury", date(2026, 11, 27), "mock").day == date(2026, 11, 25),
+        yield_percent(.0425, "decimal") == 4.25,
+        math.isclose(daily_change(101, 100, "%"), 1),
+        daily_change(60, 58, "bp") == 2,
+        daily_change(99, 100, "pt") == -1,
+    ]
+    if not all(checks):
+        raise AssertionError([i for i, value in enumerate(checks, 1) if not value])
+    return f"{len(checks)} synthetic checks passed"
+
+
+if __name__ == "__main__":
+    figures = main()
+    treasury_curve, cross_asset = figures
