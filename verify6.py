@@ -1,75 +1,221 @@
+
 import bql
 import pandas as pd
+import re
 
 bq = bql.Service()
 
-q = """
-get(generic_ticker_cusip)
-for('GT10 Govt')
-with(dates=range(2026-11-09,2026-11-13))
-"""
+TENORS = [2, 3, 5, 7, 10, 20, 30]
 
-df = bq.execute(q)[0].df().reset_index()
+SOURCES = [
+    "DEFAULT",
+    "BVN3",
+    "BVN4",
+    "BGN",
+    "CMPN",
+    "BVAL"
+]
 
-df = df.sort_values("DATE")
+START = "2026-12-07"
+END = "2026-12-11"
 
-ids = df["generic_ticker_cusip"].dropna().unique()
+RESULTS = {}
+ERRORS = {}
+SUMMARY = []
 
-print("Unique CUSIPs:", len(ids))
+print("===== PRICING SOURCE TEST =====")
 
-WI_RESULTS = {}
+for tenor in TENORS:
 
-if len(ids) == 2:
+    print(f"\n===== {tenor}Y =====")
 
-    securities = {
-        "OLD": str(ids[0]) + " Govt",
-        "NEW": str(ids[1]) + " Govt"
-    }
+    # Resolve historical benchmark.
 
-    sources = {
-        "DEFAULT": "",
-        "BVN3": ",pricing_source='BVN3'",
-        "BVN4": ",pricing_source='BVN4'"
-    }
+    try:
 
-    for label, ticker in securities.items():
+        q = f"""
+        get(generic_ticker_cusip)
+        for('GT{tenor} Govt')
+        with(dates=range({START},{END}))
+        """
 
-        for source, override in sources.items():
+        df = bq.execute(q)[0].df().reset_index()
 
-            q = f"""
-            get(yield(
-                yield_type=YTM,
-                side=Mid
-                {override}
-            ))
-            for('{ticker}')
-            with(dates=range(2026-11-05,2026-11-13))
-            """
+        df = df.sort_values("DATE")
 
-            try:
+        ids = df[
+            "generic_ticker_cusip"
+        ].dropna().unique()
 
-                d = bq.execute(q)[0].df().reset_index()
+        if len(ids) != 1:
+            print("ROLL OR UNRESOLVED: SKIPPED")
+            continue
 
-                WI_RESULTS[(label, source)] = d
+        cusip = str(ids[0])
 
-                col = next(
-                    c for c in d.columns
-                    if str(c).lower().startswith("yield")
+        if not re.fullmatch(
+            r"[0-9A-Z]{9}", cusip
+        ):
+            print("INVALID CUSIP")
+            continue
+
+        ticker = cusip + " Govt"
+
+        print("Security resolved")
+
+    except Exception as e:
+
+        print(
+            "RESOLUTION ERROR:",
+            type(e).__name__
+        )
+
+        continue
+
+    # Retrieve historical mid yields.
+
+    series = []
+
+    for source in SOURCES:
+
+        label = f"{tenor}Y_{source}"
+
+        override = (
+            ""
+            if source == "DEFAULT"
+            else f",pricing_source='{source}'"
+        )
+
+        field = (
+            "yield(yield_type=YTM,"
+            f"side=Mid{override})"
+        )
+
+        q = f"""
+        get({field})
+        for('{ticker}')
+        with(dates=range({START},{END}))
+        """
+
+        try:
+
+            df = bq.execute(q)[0].df().reset_index()
+
+            RESULTS[label] = df
+
+            col = next(
+                c for c in df.columns
+                if str(c).lower().startswith(
+                    "yield"
                 )
+            )
 
-                print("\n", label, source)
+            n = int(df[col].notna().sum())
 
-                out = pd.DataFrame({
-                    "DATE": d["DATE"],
-                    "Available": d[col].notna()
-                })
+            status = "DATA" if n else "EMPTY"
 
-                print(out.to_string(index=False))
+            print(source, status, n)
 
-            except Exception as e:
+            SUMMARY.append({
+                "tenor": tenor,
+                "source": source,
+                "status": status,
+                "non_null": n
+            })
 
-                print(label, source, type(e).__name__)
+            if n == 0 or "DATE" not in df:
+                continue
 
-else:
+            d = df[["DATE", col]].copy()
 
-    print("Expected two distinct benchmark securities")
+            d["DATE"] = pd.to_datetime(
+                d["DATE"]
+            )
+
+            d[col] = pd.to_numeric(
+                d[col],
+                errors="coerce"
+            )
+
+            if d["DATE"].duplicated().any():
+                print("DUPLICATE DATES")
+                continue
+
+            s = d.set_index("DATE")[col]
+            s.name = source
+
+            series.append(s)
+
+        except Exception as e:
+
+            ERRORS[label] = str(e)
+
+            print(source, type(e).__name__)
+
+            SUMMARY.append({
+                "tenor": tenor,
+                "source": source,
+                "status": type(e).__name__,
+                "non_null": 0
+            })
+
+    # Compare sources without printing yields.
+
+    if not series:
+        continue
+
+    comp = pd.concat(series, axis=1)
+
+    print("\nSource comparison:")
+
+    pairs = [
+        ("DEFAULT", "BVAL"),
+        ("DEFAULT", "BGN"),
+        ("DEFAULT", "CMPN"),
+        ("BVN3", "BVN4"),
+        ("BVN3", "BGN"),
+        ("BVN4", "BGN"),
+        ("BGN", "CMPN")
+    ]
+
+    for a, b in pairs:
+
+        if a not in comp or b not in comp:
+            continue
+
+        d = comp[[a, b]].dropna()
+
+        if d.empty:
+            continue
+
+        same = (
+            (d[a] - d[b]).abs() < 1e-8
+        ).sum()
+
+        print(
+            a, "vs", b,
+            "| common:", len(d),
+            "| identical:", int(same)
+        )
+
+print("\n===== FINAL SUMMARY =====")
+
+report = pd.DataFrame(SUMMARY)
+
+if not report.empty:
+
+    print(
+        report.pivot_table(
+            index="tenor",
+            columns="source",
+            values="non_null",
+            aggfunc="first"
+        ).to_string()
+    )
+
+print("\n===== COMPLETE =====")
+
+print(
+    "Non-null observations do not "
+    "verify closing timestamps."
+)
