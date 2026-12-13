@@ -2,6 +2,8 @@
 
 Run %run market_monitor.py, then e.g.
 figures = main(report_date="2026-12-10", close_time_et="15:00")
+Use "17:00" on the same mock date to see a synthetic 16:00 ET benchmark roll.
+figures[0].layout.meta["benchmarks"] contains the three change measures.
 run_self_tests() uses synthetic observations only. Use show=False to build
 without displaying. Inspect figure.layout.meta for snapshot diagnostics.
 
@@ -10,7 +12,7 @@ There is no automatic substitution of daily prices, proxies or mock data.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 import math
@@ -53,6 +55,18 @@ MOCK_START_JST = "07:00"
 MOCK_LONDON_ACTIVITY = "08:00"
 MOCK_NY_ACTIVITY = "08:00"
 MOCK_ROLL_DATE = "2026-12-10"
+MOCK_ROLL_TIME_ET = "16:00"
+MOCK_WI_HISTORY_DAYS = 3  # Fictional feed coverage, independent of auction and issue.
+ROLL_COLOR = "#AC792D"
+
+# Rolling candidate names only. Extend to other tenors only after verification.
+BENCHMARK_ALIASES = {
+    "10Y": {"CT10 Govt": "current", "CT10A Govt": "current",
+            "CT10B Govt": "old", "CT10C Govt": "double-old"},
+}
+# One attested mapping per exact effective snapshot. Include the UTC offset.
+# Example key: ("10Y", "2026-12-10T15:00:00-05:00"). Value: verified CUSIP.
+MANUAL_CUSIPS: dict[tuple[str, str], str] = {}
 
 TZ_TOKYO = ZoneInfo("Asia/Tokyo")
 TZ_LONDON = ZoneInfo("Europe/London")
@@ -204,7 +218,13 @@ DAILY_ADAPTER_OVERRIDE: Callable | None = None
 # No supported BQL call for these remaining feeds has been established.
 INTRADAY_ADAPTER: Callable | None = None
 SNAPSHOT_ADAPTER: Callable | None = None
+ALIAS_ADAPTER: Callable | None = None
 BENCHMARK_ADAPTER: Callable | None = None
+# Local interfaces, not BQL parameters. Both yield adapters receive
+# (bq, session_date, target_utc, as_of_utc, {tenor: cusip}). Return normalized
+# input for normalize_ticks with source_ticker equal to the actual CUSIP.
+SECURITY_SNAPSHOT_ADAPTER: Callable | None = None
+SECURITY_INTRADAY_ADAPTER: Callable | None = None
 
 COLORS = {
     "background": "#FFFFFF", "primary": "#172B3A", "positive": "#19815D",
@@ -434,7 +454,18 @@ Open verification items
 1-3. USGG daily pricing source/time, publication and revisions, yield unit.
 4-6. Native USGG 15:00/17:00, GT alternatives and entitled BQuant intraday interface.
 7-10. Timestamp zone, start/end semantics, five-minute coverage and retention.
-11. Dated benchmarks, rolls, yield basis and source. No automatic security proxy.
+11. Confirm historical CUSIPs, effective intervals, auction/issue and when-issued
+    coverage, reopenings, yield basis and source. CT aliases are discovery aids only.
+    ALIAS_ADAPTER(bq, tenor, alias_roles, as_of_utc) may return a mapping of
+    aliases to candidate CUSIPs. No identity is inferred from alias rank.
+    BENCHMARK_ADAPTER(bq, tenor, day, at_utc, as_of_utc, candidate_ids) must return
+    Benchmark records from a dated archive, including off-alias history. Require
+    verified intervals or exact point evidence. Use SECURITY_SNAPSHOT_ADAPTER
+    and SECURITY_INTRADAY_ADAPTER for immutable-ID data. Generic probes above
+    cannot establish a same-security comparison. For a manual override:
+    # ids = {("10Y", "2026-12-10T15:00:00-05:00"): confirmed_cusip}
+    # figures = main(mode="bloomberg", report_date="2026-12-10",
+    #                close_time_et="15:00", manual_cusips=ids)
 12-14. Price-index identities, other cross-asset IDs, settlements, contracts and CDX units.
 15-17. Dedicated trading calendars, early closes and actual calendar response schema.
 18. Browser camera download and Outlook insertion in BQuant.
@@ -741,14 +772,195 @@ def check_treasury_coverage(bq, report_date: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["method", "ET", "tenors", "status"])
 
 
-def resolve_historical_benchmark(tenor: str, day: date, mode: str, approved: bool) -> str:
-    if not approved:
-        raise PermissionError("Security proxy requires explicit approval")
+# ----- Historical Treasury security identity --------------------------------
+@dataclass(frozen=True)
+class Benchmark:
+    """An independently verified half-open interval or a single attested instant.
+
+    Auction and issue information is descriptive only. Neither establishes when
+    the security became the benchmark. A reopening can retain the same CUSIP.
+    """
+    tenor: str
+    cusip: str
+    resolution_source: str
+    resolution_status: str
+    isin: str | None = None
+    coupon: float | None = None  # Percentage points
+    maturity_date: date | None = None
+    auction_date: date | None = None
+    issue_date: date | None = None
+    benchmark_effective_from: datetime | None = None
+    benchmark_effective_to: datetime | None = None
+    verified_at: datetime | None = None
+    available_timestamp: datetime | None = None
+    auction_timestamp: datetime | None = None
+
+    def covers(self, at: datetime, as_of: datetime) -> bool:
+        if self.resolution_status not in {"verified", "manual"} or not self.resolution_source.strip():
+            return False
+        if at > as_of or (self.available_timestamp and aware(self.available_timestamp) > as_of):
+            return False
+        start, stop = self.benchmark_effective_from, self.benchmark_effective_to
+        if start is not None and at < aware(start):
+            return False
+        if stop is not None and at >= aware(stop):
+            return False
+        if self.verified_at is not None:
+            return at == aware(self.verified_at)
+        # An undated or open-ended current alias is never historical evidence.
+        return start is not None and stop is not None
+
+    def metadata(self) -> dict:
+        return {k: v.isoformat() if isinstance(v, date) else v for k, v in asdict(self).items()}
+
+
+def cusip_check_digit(body: str) -> str:
+    if not re.fullmatch(r"[0-9A-Z]{8}", body):
+        raise ValueError("Expected an eight-character Treasury CUSIP body")
+    total = 0
+    for i, char in enumerate(body):
+        value = int(char, 36) * (1 + i % 2)
+        total += value//10 + value % 10
+    return str(-total % 10)
+
+
+def checked_cusip(value: str) -> str:
+    code = value.strip().upper()
+    if len(code) != 9 or cusip_check_digit(code[:8]) != code[-1]:
+        raise ValueError("Invalid CUSIP or check digit")
+    return code
+
+
+def manual_mapping(entries: dict) -> dict:
+    result = {}
+    for (tenor, stamp), code in entries.items():
+        key = tenor, aware(stamp)
+        if tenor not in TENORS or key in result:
+            raise ValueError("Invalid tenor or duplicate manual snapshot")
+        result[key] = checked_cusip(code)
+    return result
+
+
+def mock_benchmarks(tenor: str, day: date) -> list[Benchmark]:
+    """Fictional quarterly issues. The archive extends beyond the three aliases."""
+    origin = date.fromisoformat(MOCK_ROLL_DATE)
+    if tenor not in {"2Y", "10Y", "30Y"}:
+        origin += 14*DAY
+    cycle = (day-origin).days//91
+    records = []
+    for serial in range(cycle-4, cycle+1):
+        d = origin + 91*serial*DAY
+        start = clock(d, MOCK_ROLL_TIME_ET)
+        stop = clock(d+91*DAY, MOCK_ROLL_TIME_ET)
+        body = f"M{int(tenor[:-1]):02d}{serial+20000:05d}"
+        auction = d-2*DAY
+        records.append(Benchmark(
+            tenor, body+cusip_check_digit(body), "Synthetic archive", "verified",
+            coupon=3.5 + .125*((serial+TENORS.index(tenor)) % 8),
+            maturity_date=date(d.year+int(tenor[:-1]), d.month, 15),
+            auction_date=auction, auction_timestamp=clock(auction, "13:00"), issue_date=d+5*DAY,
+            benchmark_effective_from=start, benchmark_effective_to=stop))
+    return records
+
+
+def resolve_alias_candidates(tenor: str, as_of: datetime, mode: str, bq=None) -> dict:
+    """Discovery only. An archive must independently establish the historical role."""
+    names = dict(BENCHMARK_ALIASES.get(tenor, {}))
+    if not names:
+        return {}
+    cutoff = aware(as_of)
     if mode == "mock":
-        return f"mock-{tenor}-{'B' if day >= date.fromisoformat(MOCK_ROLL_DATE) else 'A'}"
-    if BENCHMARK_ADAPTER is None:
-        raise RuntimeError("Historical benchmark selection and rolls unverified")
-    return BENCHMARK_ADAPTER(tenor, day)
+        archive = mock_benchmarks(tenor, cutoff.astimezone(TZ_NY).date())
+        known = [r for r in archive if r.benchmark_effective_from <= cutoff]
+        ranks = {"current": -1, "old": -2, "double-old": -3}
+        return {alias: known[ranks[role]].cusip for alias, role in names.items()}
+    if ALIAS_ADAPTER is None:
+        return {}
+    mapped = ALIAS_ADAPTER(bq, tenor, names, cutoff)
+    return {alias: checked_cusip(code) for alias, code in mapped.items()
+            if alias in names and code}
+
+
+def resolve_historical_benchmark(tenor: str, day: date, at: datetime, *, mode: str,
+                                 as_of: datetime, bq=None, cache=None, overrides=None,
+                                 adapter=None) -> Benchmark | None:
+    """Resolve a NY snapshot. Cache is scoped to one execution and one as-of cutoff.
+
+    The adapter must independently verify dated candidate identities, consulting
+    historical records even when today's aliases no longer cover the date.
+    A point record can confirm identity without asserting a transition time.
+    """
+    at, as_of = aware(at), aware(as_of)
+    if tenor not in TENORS or at.astimezone(TZ_NY).date() != day:
+        raise ValueError("Benchmark tenor or NY session mismatch")
+    if at > as_of:
+        return None
+    manual = (overrides or {}).get((tenor, at))
+    if manual is not None:
+        return Benchmark(tenor, checked_cusip(manual), "Manual CUSIP", "manual", verified_at=at)
+    cache = {} if cache is None else cache
+    key = (mode, tenor, as_of)
+    records, attempted = cache.setdefault(key, ([], set()))
+
+    def matching():
+        return [r for r in records if r.tenor == tenor and r.covers(at, as_of)]
+
+    matches = matching()
+    if not matches and at not in attempted:
+        attempted.add(at)
+        if mode == "mock" and adapter is None:
+            rows = mock_benchmarks(tenor, day)
+        else:
+            loader = adapter or BENCHMARK_ADAPTER
+            if loader is None:
+                return None
+            alias_key = ("candidates", tenor, as_of)
+            if alias_key not in cache:
+                try:
+                    cache[alias_key] = resolve_alias_candidates(tenor, as_of, mode, bq)
+                except Exception:
+                    # Alias discovery is optional. The dated archive is authoritative.
+                    cache[alias_key] = {}
+            rows = loader(bq, tenor, day, at, as_of, dict(cache[alias_key]))
+        for record in rows or ():
+            if not isinstance(record, Benchmark) or record.tenor != tenor:
+                raise ValueError("Invalid benchmark response")
+            if record.resolution_status == "verified":
+                records.append(replace(record, cusip=checked_cusip(record.cusip)))
+        matches = matching()
+    if len({r.cusip for r in matches}) != 1:
+        return None
+    # Conflicting start times cannot justify a timestamped chart marker.
+    selected = matches[0]
+    starts = {r.benchmark_effective_from for r in matches}
+    if len(starts) > 1:
+        selected = replace(selected, benchmark_effective_from=None, verified_at=at)
+    return selected
+
+
+def benchmark_comparison(old: Benchmark | None, new: Benchmark | None,
+                         old_yield: float | None, same_yield: float | None,
+                         latest_yield: float | None, start: datetime, end: datetime) -> dict:
+    """All three changes use percentage-point yield inputs and return basis points."""
+    status = "unknown"
+    if old and new:
+        status = "roll" if old.cusip != new.cusip else "unchanged"
+    transition = None
+    if status == "roll" and new.benchmark_effective_from is not None:
+        ts = aware(new.benchmark_effective_from)
+        if start < ts <= end:
+            transition = ts.isoformat()
+    same = benchmark = effect = None
+    if new and latest_yield is not None:
+        if same_yield is not None:
+            same = bp(latest_yield, same_yield)
+        if old and old_yield is not None:
+            benchmark = bp(latest_yield, old_yield)
+        if same is not None and benchmark is not None:
+            effect = benchmark-same
+    return dict(previous=old.metadata() if old else None, current=new.metadata() if new else None,
+                roll_status=status, transition_timestamp=transition, same_security_change_bp=same,
+                benchmark_change_bp=benchmark, roll_effect_bp=effect)
 
 
 # ----- Synthetic feeds ------------------------------------------------------
@@ -809,7 +1021,7 @@ def mock_moves(s: Session) -> tuple[pd.DatetimeIndex, np.ndarray]:
     return times, level + shift[0] + twist*(slope+shift[1]) + noise
 
 
-def synthetic_ticks(s: Session, proxy: bool = False) -> pd.DataFrame:
+def synthetic_ticks(s: Session, proxy: bool = False, securities: dict | None = None) -> pd.DataFrame:
     """One minute observations. Draws are independent of query time and display grid."""
     if not s.close:
         return pd.DataFrame()
@@ -824,13 +1036,26 @@ def synthetic_ticks(s: Session, proxy: bool = False) -> pd.DataFrame:
     rows = []
     for i, name in enumerate(TENORS):
         y = base[i] + moves[i]/100
-        ticker = resolve_historical_benchmark(name, d, "mock", True) if proxy else TREASURY_TICKERS[name]
+        ticker = TREASURY_TICKERS[name]
+        if proxy:
+            ticker = resolve_historical_benchmark(name, d, s.close, mode="mock", as_of=s.close).cusip
+        if securities is not None:
+            ticker = securities.get(name)
+            # Simulated security-specific levels, never prices for arbitrary manual IDs.
+            security = next((r for r in mock_benchmarks(name, d+91*DAY) if r.cusip == ticker), None)
+            if security is None:
+                continue
+            first_print = security.benchmark_effective_from - MOCK_WI_HISTORY_DAYS*DAY
+            if first_print > times[-1]:
+                continue
+            spread = {"2Y": .7, "10Y": 2.3, "30Y": 1.5}.get(name, 1.1)
+            y = np.where(times >= first_print, y - (int(ticker[3:8]) % 2)*spread/100, np.nan)
         rows.append(pd.DataFrame(dict(
             instrument=name, session_date=d, timestamp=times, semantics="tick", minutes=0,
             available_timestamp=times + pd.Timedelta(seconds=MOCK_PUBLICATION_SECONDS),
             value=y.round(5), unit="percent", source_ticker=ticker,
             pricing_source="Synthetic", snapshot_method="intraday", is_proxy=proxy)))
-    return pd.concat(rows, ignore_index=True)
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
 
 def daily_approval(name: str, ticker: str) -> DailyConvention | None:
@@ -929,7 +1154,7 @@ def normalize_daily(raw: pd.DataFrame, mode: str, calendars=None, *,
 
 # ----- Validation and financial calculations --------------------------------
 def normalize_ticks(raw: pd.DataFrame, s: Session, as_of: datetime, mode: str,
-                    allow_proxy: bool = False) -> pd.DataFrame:
+                    allow_proxy: bool = False, *, securities: dict | None = None) -> pd.DataFrame:
     """Adapters declare tick, start or end and duration in minutes.
 
     actual_timestamp is the last information time included in the observation.
@@ -952,10 +1177,15 @@ def normalize_ticks(raw: pd.DataFrame, s: Session, as_of: datetime, mode: str,
     for col in ("source_ticker", "pricing_source", "snapshot_method"):
         if not df[col].map(lambda x: isinstance(x, str) and bool(x.strip())).all():
             raise ValueError("Missing Treasury provenance")
-    if df.is_proxy.iloc[0]:
+    if securities is not None:
+        if df.is_proxy.iloc[0] or not df.source_ticker.eq(df.instrument.map(securities)).all():
+            raise ValueError("Security request returned a different CUSIP or a proxy")
+    elif df.is_proxy.iloc[0]:
+        if not allow_proxy:
+            raise PermissionError("Security proxy requires explicit approval")
         for name, subset in df.groupby("instrument"):
-            expected = resolve_historical_benchmark(name, s.day, mode, allow_proxy)
-            if not subset.source_ticker.eq(expected).all():
+            expected = resolve_historical_benchmark(name, s.day, s.close, mode=mode, as_of=as_of)
+            if not expected or not subset.source_ticker.eq(expected.cusip).all():
                 raise ValueError("Incorrect historical benchmark")
     elif not df.source_ticker.eq(df.instrument.map(TREASURY_TICKERS)).all():
         raise ValueError("Unverified generic series")
@@ -1143,7 +1373,8 @@ def intraday_changes(ticks: pd.DataFrame, base: dict, left: datetime, right: dat
 
 def treasury_data(day: date, as_of: datetime, mode: str, bq, calendars, convention: str,
                   policy: str, interval: int, max_age: float, start_override, end_override,
-                  tokyo: str, london: str, ny: str, allow_proxy: bool, strict: bool) -> dict:
+                  tokyo: str, london: str, ny: str, allow_proxy: bool, strict: bool,
+                  manual_cusips: dict | None = None) -> dict:
     cur = session("treasury", day, mode, calendars)
     prev = previous("treasury", day, mode, calendars)
     end, baseline = (target(s, convention, policy) for s in (cur, prev))
@@ -1161,75 +1392,138 @@ def treasury_data(day: date, as_of: datetime, mode: str, bq, calendars, conventi
         data.update(curve_status=reason, line_status=reason)
         return data
 
-    def observations(s, at):
+    cache = {}
+    overrides = manual_mapping(MANUAL_CUSIPS if manual_cusips is None else manual_cusips)
+    errors = calendars.setdefault("_errors", {}) if calendars is not None else {}
+
+    def identities(s, at):
+        result = {}
+        for t in TENORS:
+            try:
+                record = resolve_historical_benchmark(
+                    t, at.astimezone(TZ_NY).date(), at, mode=mode, as_of=as_of,
+                    bq=bq, cache=cache, overrides=overrides)
+            except Exception as exc:
+                if mode == "mock":
+                    raise
+                errors[f"Benchmark {t} {s.day}"] = type(exc).__name__
+                record = None
+            if record:
+                result[t] = record
+        if len({r.cusip for r in result.values()}) != len(result):
+            raise ValueError("Duplicate benchmark CUSIP across tenors")
+        return result
+
+    def observations(s, at, ids):
+        """Price only the requested immutable identities, even before benchmark entry."""
+        if not ids:
+            return {}, pd.DataFrame()
         if mode == "mock":
-            ticks = normalize_ticks(synthetic_ticks(s), s, as_of, mode, allow_proxy)
+            raw = synthetic_ticks(s, securities=ids)
+            ticks = normalize_ticks(raw, s, as_of, mode, securities=ids)
             frames = [ticks]
         else:
-            def read(method, loader, *args):
+            def read(method, loader):
+                if loader is None:
+                    return pd.DataFrame()
                 try:
-                    return normalize_ticks(loader(bq, *args), s, as_of, mode, allow_proxy)
+                    raw = loader(bq, s.day, min(at, as_of), as_of, dict(ids))
+                    return normalize_ticks(raw, s, as_of, mode, securities=ids)
                 except Exception as exc:
-                    calendars["_errors"][f"{method} {s.day}"] = type(exc).__name__
+                    errors[f"{method} {s.day}"] = type(exc).__name__
                     return pd.DataFrame()
 
-            native = (read("snapshot", fetch_snapshot, s.day, at, as_of)
-                      if at <= as_of else pd.DataFrame())
-            ticks = read("intraday", fetch_intraday_data, s.day, as_of)
-            frames = [f for f in (native, ticks) if not f.empty] or [pd.DataFrame()]
+            native = read("snapshot", SECURITY_SNAPSHOT_ADAPTER) if at <= as_of else pd.DataFrame()
+            ticks = read("intraday", SECURITY_INTRADAY_ADAPTER)
+            frames = [native, ticks]
+        best = {}
         for frame in frames:
-            snap, reason = extract_snapshot(frame, s, clock(s.day, convention), at, as_of, max_age)
-            if not reason:
+            snap, _ = extract_snapshot(frame, s, clock(s.day, convention), at, as_of, max_age)
+            if len(snap) > len(best):
+                best = snap
+            if len(best) == len(ids):
                 break
-        return snap, reason, ticks
+        for t, record in best.items():
+            record["cusip"] = ids[t]
+        return best, ticks
 
-    try:
-        prior, p_reason, _ = observations(prev, baseline)
-        current, reason, ticks = observations(cur, end)
-        data.update(current=current, prior=prior)
-        for name in current.keys() & prior.keys():
-            issue = compatible(current[name], prior[name])
-            if issue:
-                raise ValueError(issue)
-        data["curve_status"] = reason or ("Previous · "+p_reason if p_reason else "")
-        if mode == "bloomberg" and SNAPSHOT_ADAPTER is None and INTRADAY_ADAPTER is None:
-            if end <= as_of:
-                data["curve_status"] = "Timestamped Treasury snapshots unverified"
-            data["line_status"] = "Intraday Treasury history unverified"
+    # Before a requested cutoff, only the partial intraday figure may use the
+    # security known at AS_OF. Never resolve a future benchmark to plot history.
+    old = identities(prev, baseline)
+    new = identities(cur, min(end, as_of)) if as_of >= opening else {}
+    fixed = {t: r.cusip for t, r in new.items()}
+    changed = {t: r.cusip for t, r in old.items() if fixed.get(t) != r.cusip}
+    current, ticks = observations(cur, end, fixed)
+    prior, _ = observations(prev, baseline, fixed)
+    previous_benchmark = {t: prior[t] for t in prior if t in old and t not in changed}
+    if changed:
+        old_prices, _ = observations(prev, baseline, changed)
+        previous_benchmark.update(old_prices)
+
+    def comparable(t, prices):
+        if t in prices and t in current and prices[t]["pricing_source"] == current[t]["pricing_source"]:
+            return prices[t]["yield"]
+        return None
+
+    comparisons = {}
+    for t in TENORS:
+        comparisons[t] = benchmark_comparison(
+            old.get(t), new.get(t) if as_of >= end else None,
+            comparable(t, previous_benchmark), comparable(t, prior),
+            current.get(t, {}).get("yield"), baseline, end)
+    data.update(current=current, prior=prior, previous_benchmark=previous_benchmark,
+                benchmarks=comparisons)
+    if any(r.resolution_status == "manual" for r in (*old.values(), *new.values())):
+        data["notes"].append("Manual CUSIP")
+    unknown = [t for t, r in comparisons.items() if r["roll_status"] == "unknown"]
+    if unknown and as_of >= end:
+        data["notes"].append("Roll status unknown" + (" · " + ", ".join(unknown)
+                                                      if len(unknown) < len(TENORS) else ""))
+    missing = [t for t in TENORS if t not in fixed]
+    absent = [t for t in TENORS if t not in current]
+    incomplete = [t for t in TENORS if t not in prior and comparisons[t]["roll_status"] != "roll"]
+    if end > as_of:
+        data["curve_status"] = "Snapshot after as-of"
+    elif missing:
+        data["curve_status"] = "Historical benchmark unavailable · " + ", ".join(missing)
+    elif absent:
+        data["curve_status"] = "Missing or stale snapshot · " + ", ".join(absent)
+    elif incomplete:
+        data["curve_status"] = "Previous snapshot unavailable · " + ", ".join(incomplete)
+    elif any(compatible(current[t], prior[t]) for t in prior):
+        data["curve_status"] = "Inconsistent same-security source"
+
+    if not bounds:
+        data["line_status"] = "Session has not started"
+    elif not fixed:
+        data["line_status"] = "Historical benchmark unavailable"
+    elif ticks.empty:
+        data["line_status"] = "Security intraday history unavailable"
+    else:
+        try:
+            series = intraday_changes(ticks, prior, *bounds, interval, max_age)
+        except ValueError as exc:
+            data["line_status"] = str(exc)
             return data
-        if not bounds:
-            data["line_status"] = "Session has not started"
-        elif any(t not in prior for t in TENOR_COLORS):
-            data["line_status"] = "Previous snapshot unavailable"
-        elif ticks.empty:
-            data["line_status"] = "Intraday history unavailable"
+        gaps = [t for t in TENOR_COLORS if series[t].isna().all()]
+        # A missing when-issued baseline suppresses only that tenor, never
+        # substitutes the previous benchmark or flattens the series to zero.
+        unexplained = [t for t in gaps if comparisons[t]["roll_status"] != "roll"]
+        if (strict and unexplained) or len(gaps) == len(TENOR_COLORS):
+            data["line_status"] = "Intraday unavailable · " + ", ".join(gaps)
         else:
-            try:
-                series = intraday_changes(ticks, prior, *bounds, interval, max_age)
-            except ValueError as exc:
-                data["line_status"] = str(exc)
-                return data
-            absent = [t for t in TENOR_COLORS if series[t].isna().all()]
-            if absent and (strict or len(absent) == len(TENOR_COLORS)):
-                data["line_status"] = "Intraday unavailable · " + ", ".join(absent)
-            else:
-                if absent:
-                    data["notes"].append("Missing " + ", ".join(absent))
-                if bounds[1] == end:
-                    for t in TENOR_COLORS:
-                        final = series[t].iloc[-1]
-                        if t in current and np.isfinite(final) and not np.isclose(
-                                final, bp(current[t]["yield"], prior[t]["yield"]), atol=1e-7):
-                            data["line_status"] = "Intraday endpoint differs from snapshot"
-                data["series"] = series
-        records = [*current.values(), *prior.values()]
-        if any(r["is_proxy"] for r in records):
-            data["notes"].append("Security proxy")
-        age = max((r["observation_age"] for r in records), default=0)
-        if age:
-            data["notes"].append(f"Prints up to {age:g} min before cutoff")
-    except (ValueError, PermissionError) as exc:
-        data.update(curve_status=str(exc), line_status=str(exc))
+            if gaps:
+                data["line_note"] = "Unavailable " + ", ".join(gaps)
+            if bounds[1] == end:
+                for t in TENOR_COLORS:
+                    final = series[t].iloc[-1]
+                    if t in current and t in prior and np.isfinite(final) and not np.isclose(
+                            final, bp(current[t]["yield"], prior[t]["yield"]), atol=1e-7):
+                        data["line_status"] = "Intraday endpoint differs from snapshot"
+            data["series"] = series
+    age = max((r["observation_age"] for r in (*current.values(), *prior.values())), default=0)
+    if age:
+        data["notes"].append(f"Prints up to {age:g} min before cutoff")
     return data
 
 
@@ -1255,6 +1549,8 @@ def note(fig, x, y, text, dx=0, dy=0, size=11, color=GREY, anchor="left", **kwar
 
 def style(fig, index: int, day: date, mode: str, width: int, header: str, footer: str = ""):
     l, r, t, b = [(58, 54, 66, 48), (42, 65, 68, 48), (16, 16, 48, 30)][index]
+    extra = footer.count("<br>")*14
+    b += extra
     fig.update_layout(
         template="none", width=width, height=HEIGHTS[index], autosize=False,
         margin=dict(l=l, r=r, t=t, b=b, pad=0, autoexpand=False),
@@ -1273,7 +1569,7 @@ def style(fig, index: int, day: date, mode: str, width: int, header: str, footer
     label = "Illustrative data" if mode == "mock" else "Historical publication vintages unverified"
     note(fig, 0, 0, label, 16-l, 13-b, 10, COLORS["muted_text"])
     if footer:
-        note(fig, 1, 0, footer, r-16, 13-b, 10, GREY, "right")
+        note(fig, 1, 0, footer, r-16, 13-b+extra/2, 10, GREY, "right")
 
 
 def unavailable(fig, status: str):
@@ -1298,6 +1594,44 @@ def session_label(s: Session, at: datetime) -> str:
             (" (early)" if s.early and s.close == at else ""))
 
 
+def roll_footer(notes: list, text: str) -> str:
+    """Keep roll information in the exported plot, clear of the source note."""
+    normal = "  ·  ".join(notes)
+    if not text:
+        return normal
+    gold = f'<span style="color:{ROLL_COLOR}">{text}</span>'
+    if not normal:
+        return gold
+    return normal + ("<br>" if len(normal)+len(text) > 86 else "  ·  ") + gold
+
+
+def benchmark_hover(record: dict) -> str:
+    """Describe the two historical benchmark identities and the three changes."""
+    if not record:
+        return ""
+    parts = []
+    for key in ("previous", "current"):
+        bond = record[key]
+        value = "unknown"
+        if bond:
+            value = bond["cusip"]
+            if bond["coupon"] is not None:
+                value += f" · {bond['coupon']:g}%"
+            if bond["maturity_date"]:
+                value += " · " + bond["maturity_date"]
+        parts.append(f"{key.title()} benchmark  {value}")
+    if record["roll_status"] == "roll":
+        stamp = record["transition_timestamp"]
+        when = (aware(stamp).astimezone(TZ_NY).strftime("%d %b %Y %H:%M:%S ET")
+                if stamp else "unknown")
+        parts.append("Transition  " + when)
+    for label, key in (("Same security", "same_security_change_bp"),
+                       ("Benchmark change", "benchmark_change_bp"), ("Roll effect", "roll_effect_bp")):
+        value = record[key]
+        parts.append(label + "  " + (signed(value, 2)+" bp" if value is not None else "unavailable"))
+    return "<br>" + "<br>".join(parts)
+
+
 def curve_label_shifts(lines: np.ndarray, i: int, bar: float, height: int,
                        spacing: float) -> tuple[float, float]:
     """Place both labels in screen pixels, accounting for nearby sloping segments."""
@@ -1306,8 +1640,10 @@ def curve_label_shifts(lines: np.ndarray, i: int, bar: float, height: int,
     centers = np.arange(10, height-9)
     clear = np.ones(len(centers), dtype=bool)
     for line in lines:
+        if not np.isfinite(line[i]):
+            continue
         edges = line[i] + (line[max(i-1, 0):i+2] - line[i]) * (19 / spacing)
-        clear &= (centers < edges.min()-10) | (centers > edges.max()+10)
+        clear &= (centers < np.nanmin(edges)-10) | (centers > np.nanmax(edges)+10)
     centers = centers[clear]
     rate = lines[0, i]
     outward = 1 if bar >= height/2 else -1
@@ -1328,20 +1664,26 @@ def curve_label_shifts(lines: np.ndarray, i: int, bar: float, height: int,
 
 def figure_curve(data: dict, mode: str, width: int) -> go.Figure:
     fig = make_subplots(specs=[[{"secondary_y": True}]])
-    style(fig, 0, data["day"], mode, width, snapshot_title(data), "  ·  ".join(data["notes"]))
+    comparisons = data.get("benchmarks", {})
+    rolls = {t: r["roll_effect_bp"] for t, r in comparisons.items() if r["roll_status"] == "roll"}
+    effects = [f"{t} ({signed(v)} bp)" if v is not None else f"{t} (unavailable)"
+               for t, v in rolls.items()]
+    foot = "* Benchmark roll · " + ", ".join(effects) if rolls else ""
+    style(fig, 0, data["day"], mode, width, snapshot_title(data), roll_footer(data["notes"], foot))
     if data["curve_status"]:
         return unavailable(fig, data["curve_status"])
-    latest, prior = [np.array([data[key][t]["yield"] for t in TENORS])
-                     for key in ("current", "prior")]
+    hover = [benchmark_hover(comparisons.get(t, {})) for t in TENORS]
+    latest = np.array([data["current"][t]["yield"] for t in TENORS])
+    prior = np.array([data["prior"].get(t, {}).get("yield", np.nan) for t in TENORS])
     changes = bp(latest, prior)
-    lo, hi = min(latest.min(), prior.min()), max(latest.max(), prior.max())
+    lo, hi = np.nanmin([latest, prior]), np.nanmax([latest, prior])
     margin = fig.layout.margin
     height = fig.layout.height - margin.t - margin.b
     spacing = (width - margin.l - margin.r) / len(TENORS)
     # Independent scales on the same canvas, with room for the outermost labels.
     mid = (lo+hi)/2
     half = max(hi-lo, .04)/2 * height/(height-54)
-    cap = max(.5, np.max(np.abs(changes)) * height/(height-54))
+    cap = max(.5, np.max(np.abs(changes[np.isfinite(changes)]), initial=0.) * height/(height-54))
     fig.update_layout(xaxis=dict(domain=[0, 1], type="category",
                                  categoryorder="array", categoryarray=list(TENORS),
                                  tickfont=dict(size=12, color=NAVY), range=[-.5, 6.5]),
@@ -1352,29 +1694,39 @@ def figure_curve(data: dict, mode: str, width: int) -> go.Figure:
                                   nticks=6, zeroline=False))
     fig.add_shape(type="line", xref="paper", x0=0, x1=.985, yref="y2", y0=0, y1=0,
                   layer="below", line=dict(color=COLORS["zero_line"], width=1, dash="dash"))
+    if rolls:
+        fig.update_xaxes(tickmode="array", tickvals=list(TENORS),
+                         ticktext=[f'<span style="color:{ROLL_COLOR}">{t}*</span>' if t in rolls
+                                   else t for t in TENORS])
     for y, s, at, current in [(prior, data["prev"], data["baseline"], False),
                               (latest, data["cur"], data["end"], True)]:
+        label = session_label(s, at)
+        if not current and (rolls or any(r["roll_status"] == "unknown" for r in comparisons.values())):
+            label += " · same securities"
         fig.add_trace(go.Scatter(
-            x=TENORS, y=y, name=session_label(s, at), mode="lines+markers" if current else "lines",
+            x=TENORS, y=y, name=label, mode="lines+markers" if current else "lines",
+            connectgaps=False, customdata=hover,
             marker=dict(size=6, color=NAVY), legendrank=1 if current else 2,
             zorder=2 if current else 1,
             line=dict(color=NAVY if current else COLORS["previous"], width=2 if current else 1.4,
                       dash="solid" if current else "dash", shape="linear"),
-            hovertemplate="%{x}   %{y:.3f}%<extra>%{fullData.name}</extra>"), secondary_y=False)
+            hovertemplate="%{x}   %{y:.3f}%%{customdata}<extra>%{fullData.name}</extra>"), secondary_y=False)
     fig.add_trace(go.Bar(x=TENORS, y=changes, width=.44, name="1D change (bp)",
-                         opacity=.66, zorder=0, marker_color=[direction(v) for v in changes],
-                         showlegend=False,
-                         hovertemplate="%{x}   %{y:+.1f} bp<extra></extra>"), secondary_y=True)
+                         opacity=.66, zorder=0, marker_color=[direction(v if np.isfinite(v) else None)
+                                                            for v in changes],
+                         showlegend=False, customdata=hover,
+                         hovertemplate="%{x}   %{y:+.1f} bp%{customdata}<extra></extra>"), secondary_y=True)
     lines = (1 + (np.array([latest, prior])-mid)/half) * height/2
     for i, v in enumerate(changes):
-        bar = (1 + v/cap) * height/2
+        valid = np.isfinite(v)
+        bar = (1 + (v/cap if valid else 0)) * height/2
         dy, db = curve_label_shifts(lines, i, bar, height, spacing)
         fig.add_annotation(x=TENORS[i], y=latest[i], text=f"<b>{latest[i]:.3f}</b>",
                            yshift=dy, showarrow=False, font=dict(size=12, color=NAVY),
                            bgcolor="rgba(255,255,255,.88)", borderpad=0)
-        fig.add_annotation(x=TENORS[i], y=v, yref="y2", text=signed(v),
+        fig.add_annotation(x=TENORS[i], y=v if valid else 0, yref="y2", text=signed(v) if valid else "N/A",
                            yshift=db, showarrow=False, bgcolor="rgba(255,255,255,.88)", borderpad=0,
-                           font=dict(color=direction(v, True), size=12))
+                           font=dict(color=direction(v, True) if valid else GREY, size=12))
     note(fig, 1, 1, "Yield (%)   /   1D change (bp)", 0, 18, 11, GREY, "right")
     return fig
 
@@ -1408,13 +1760,26 @@ def jst_labels(grid: pd.DatetimeIndex) -> tuple[list, list]:
 def figure_intraday(data: dict, mode: str, width: int) -> go.Figure:
     fig = go.Figure()
     notes = list(data["notes"])
+    comparisons = data.get("benchmarks", {})
+    transitions, untimed = {}, []
+    for t in TENOR_COLORS:
+        record = comparisons.get(t, {})
+        if record.get("roll_status") == "roll":
+            stamp = record["transition_timestamp"]
+            if stamp:
+                transitions.setdefault(aware(stamp), []).append(t)
+            else:
+                untimed.append(t)
+    if data.get("line_note"):
+        notes.append(data["line_note"])
     if data["baseline"] and not data["line_status"]:
         notes.append("vs " + session_label(data["prev"], data["baseline"]))
     if data["bounds"] and data["end"] and data["bounds"][1] < data["end"]:
         notes.append("Through " + et(data["bounds"][1]) + " ET")
         if data["curve_status"] == "Snapshot after as-of":
             notes.append("Snapshot pending")
-    style(fig, 1, data["day"], mode, width, snapshot_title(data), "  ·  ".join(notes))
+    foot = "Roll time unavailable · " + ", ".join(untimed) if untimed else ""
+    style(fig, 1, data["day"], mode, width, snapshot_title(data), roll_footer(notes, foot))
     if data["line_status"]:
         return unavailable(fig, data["line_status"])
     df = data["series"]
@@ -1429,23 +1794,40 @@ def figure_intraday(data: dict, mode: str, width: int) -> go.Figure:
     fig.update_yaxes(range=[low, high], nticks=6, zeroline=True,
                      zerolinecolor=COLORS["zero_line"], zerolinewidth=1.3)
     note(fig, 1, 1, "Change (bp)   /   JST", 0, 18, 11, GREY, "right")
+    labels_at = []
     for marker, key in [("LDN", "london"), ("NY", "ny")]:
         pos = (data[key]-grid[0]).total_seconds()/60
         if 0 <= pos <= x[-1]:
             fig.add_shape(type="line", x0=pos, x1=pos, yref="paper", y0=0, y1=.9,
                           line=dict(color=COLORS["zero_line"], width=.9, dash="dash"), layer="below")
             note(fig, pos/x[-1], .96, marker, size=10, anchor="center")
+            labels_at.append(pos/x[-1])
+    for timestamp in sorted(transitions):
+        if grid[0] <= timestamp <= grid[-1]:
+            pos = (timestamp-grid[0]).total_seconds()/60
+            fig.add_shape(type="line", x0=pos, x1=pos, yref="paper", y0=0, y1=.9,
+                          line=dict(color=ROLL_COLOR, width=.9, dash="dash"), layer="below")
+            frac = pos/x[-1]
+            if not any(abs(p-frac) < .05 for p in labels_at):
+                note(fig, frac, .96, "Roll", size=10, color=ROLL_COLOR, anchor="center")
+                labels_at.append(frac)
+            elif any(abs((data[k]-timestamp).total_seconds()/60) < .05*x[-1]
+                     for k in ("ny", "london")):
+                note(fig, frac, .96, "Roll", dy=12, size=10, color=ROLL_COLOR, anchor="center")
     finals = df.iloc[-1].dropna().to_dict()
     positions = separated(finals, low+.05*(high-low), high-.05*(high-low),
-                          (high-low)*16/(HEIGHTS[1]-116))
+                          (high-low)*16/(HEIGHTS[1]-fig.layout.margin.t-fig.layout.margin.b))
     for t, color in TENOR_COLORS.items():
+        if df[t].isna().all():
+            continue
         actual = df.attrs["times"].get(t, grid)
         times = actual.tz_convert(TZ_TOKYO).strftime("%d %b %H:%M JST")
         fig.add_trace(go.Scatter(x=(actual-grid[0]).total_seconds()/60, y=df[t],
                                  mode="lines", name=t, connectgaps=False,
                                  line=dict(color=color, width=1.7, shape="linear", simplify=False),
                                  customdata=times, hovertemplate="%{customdata}   %{y:+.2f} bp"
-                                 "<extra>%{fullData.name}</extra>"))
+                                 + benchmark_hover(comparisons.get(t, {}))
+                                 + "<extra>%{fullData.name}</extra>"))
         if t in finals:
             ya, yb = [(v-low)/(high-low) for v in (finals[t], positions[t])]
             fig.add_shape(type="line", xref="paper", yref="paper",
@@ -1530,6 +1912,7 @@ def main(mode: str = MODE, report_date=REPORT_DATE, as_of=AS_OF,
          snapshot_max_age_minutes: float = SNAPSHOT_MAX_AGE_MINUTES,
          strict_data_validation: bool = STRICT_DATA_VALIDATION,
          allow_proxy_series: bool = ALLOW_PROXY_SERIES,
+         manual_cusips: dict | None = None,
          allow_unverified_close: bool = ALLOW_UNVERIFIED_CLOSE,
          early_close_policy: str = EARLY_CLOSE_POLICY, figure_width: int = FIGURE_WIDTH,
          png_scale: float = PNG_SCALE, show: bool = True) -> tuple[go.Figure, ...]:
@@ -1551,7 +1934,8 @@ def main(mode: str = MODE, report_date=REPORT_DATE, as_of=AS_OF,
         data = treasury_data(day, cutoff, mode, bq, calendars, close_time_et, early_close_policy,
                              intraday_interval_minutes, snapshot_max_age_minutes,
                              intraday_start_override, intraday_end_override, tokyo_start_jst,
-                             london_start_local, ny_start_local, allow_proxy_series, strict_data_validation)
+                             london_start_local, ny_start_local, allow_proxy_series, strict_data_validation,
+                             manual_cusips)
     except Exception as exc:
         if mode == "mock":
             raise
@@ -1593,6 +1977,8 @@ def main(mode: str = MODE, report_date=REPORT_DATE, as_of=AS_OF,
             meta["bloomberg"] = diagnostics
         if i < 2:
             meta.update(current=data["current"], prior=data["prior"],
+                        previous_benchmark=data.get("previous_benchmark", {}),
+                        benchmarks=data.get("benchmarks", {}),
                         status=data["curve_status" if i == 0 else "line_status"])
         else:
             meta.update(assets=values)
@@ -1603,6 +1989,120 @@ def main(mode: str = MODE, report_date=REPORT_DATE, as_of=AS_OF,
 
 
 # ----- Synthetic regression suite ------------------------------------------
+def test_benchmark_rolls(check, rejects) -> None:
+    """Exercise dated resolution, return decomposition and static Plotly content."""
+    d = date.fromisoformat(MOCK_ROLL_DATE)
+    early, late = clock(d, "15:00"), clock(d, "17:00")
+    cutoff = late+DAY
+    start = clock(d-DAY, "17:00")
+    transition = clock(d, MOCK_ROLL_TIME_ET)
+
+    def resolve(ts, **options):
+        return resolve_historical_benchmark("10Y", ts.astimezone(TZ_NY).date(), ts,
+                                            mode="mock", as_of=cutoff, **options)
+
+    aliases = resolve_alias_candidates("10Y", cutoff, "mock")
+    new, old = resolve(late), resolve(early)
+    check(new.cusip == aliases["CT10 Govt"] == aliases["CT10A Govt"], "current aliases")
+    check(old.cusip == aliases["CT10B Govt"], "today's old was current at 15:00")
+    check(resolve(late-182*DAY).cusip == aliases["CT10C Govt"], "double-old was current")
+    check(resolve(late-455*DAY).cusip not in aliases.values(), "archive outside current aliases")
+    check(len({resolve(late-n*91*DAY).cusip for n in range(6)}) == 6, "multiple historical rolls")
+    check(resolve(transition).cusip == new.cusip and
+          resolve(transition-timedelta(seconds=1)).cusip == old.cusip, "half-open intervals")
+    check(new.auction_timestamp < early < transition and new.issue_date > d,
+          "auction and issue do not determine benchmark transition")
+    check(resolve(cutoff+DAY) is None, "no future identity")
+    rejects(lambda: resolve_historical_benchmark("10Y", d-DAY, late, mode="mock", as_of=cutoff))
+    rejects(lambda: manual_mapping({("10Y", late): "CT10A Govt"}))
+    rejects(lambda: manual_mapping({("10Y", late): new.cusip[:-1]+str((int(new.cusip[-1])+1)%10)}))
+    calls = []
+
+    def archive(*args):
+        calls.append(args)
+        return [old, new]
+
+    cache = {}
+    for ts in (start, late, late):
+        check(resolve(ts, cache=cache, adapter=archive) is not None, "cached interval lookup")
+    check(len(calls) == 1 and calls[0][-1] == aliases, "archive reused per execution")
+    check(resolve(start, adapter=lambda *_: [new]) is None, "no current-security substitution")
+    check(resolve(late, adapter=lambda *_: [replace(new, available_timestamp=cutoff+DAY)]) is None,
+          "unpublished mapping")
+    check(resolve(late, adapter=lambda *_: [new, replace(new, cusip=old.cusip)]) is None,
+          "reject conflicting intervals")
+    undated = replace(new, benchmark_effective_from=None, benchmark_effective_to=None)
+    check(resolve(late, adapter=lambda *_: [undated]) is None, "reject undated alias")
+    check(resolve(late, adapter=lambda *_: [replace(undated, verified_at=late)]) is not None,
+          "verified point evidence")
+    manual = manual_mapping({("10Y", late.isoformat()): new.cusip})
+    check(resolve(late, overrides=manual).resolution_status == "manual" and
+          resolve(early, overrides=manual).cusip == old.cusip, "exact override only")
+    reopening = replace(old, auction_date=d, auction_timestamp=clock(d, "13:00"), issue_date=d+DAY,
+                        benchmark_effective_from=transition, benchmark_effective_to=new.benchmark_effective_to)
+    reopened = resolve(late, adapter=lambda *_: [old, reopening])
+    record = benchmark_comparison(resolve(start), reopened, 4., 4., 4.1, start, late)
+    check(record["roll_status"] == "unchanged" and record["roll_effect_bp"] == 0,
+          "same-CUSIP reopening")
+    unknown = benchmark_comparison(None, new, None, 4., 4.1, start, late)
+    check(unknown["roll_status"] == "unknown" and unknown["roll_effect_bp"] is None,
+          "unknown previous identity")
+    check(benchmark_comparison(old, None, 4., None, None, start, late)["roll_status"] == "unknown",
+          "unknown current identity")
+    record = benchmark_comparison(old, new, 4., 4.023, 4.050, start, late)
+    check(np.allclose([record["benchmark_change_bp"], record["same_security_change_bp"],
+                       record["roll_effect_bp"]], [5., 2.7, 2.3]), "change decomposition")
+
+    def scenario(hhmm, overrides=None):
+        return treasury_data(d, cutoff, "mock", None, None, hhmm, "actual", 5, 5,
+                             None, None, "08:00", "08:00", "08:00", False, True,
+                             manual_cusips=overrides or {})
+
+    before, after = scenario("15:00"), scenario("17:00")
+    check(before["current"]["10Y"]["cusip"] == old.cusip and
+          after["current"]["10Y"]["cusip"] == new.cusip, "15:00 vs 17:00 benchmark")
+    check(after["prior"]["10Y"]["cusip"] == new.cusip and
+          after["previous_benchmark"]["10Y"]["cusip"] == old.cusip, "two distinct baselines")
+    comparison = after["benchmarks"]["10Y"]
+    i = TENORS.index("10Y")
+    curve, lines = figure_curve(after, "mock", 800), figure_intraday(after, "mock", 800)
+    check(np.isclose(curve.data[-1].y[i], comparison["same_security_change_bp"]) and
+          np.isclose(after["series"]["10Y"].iloc[-1], comparison["same_security_change_bp"]),
+          "fixed security reconciliation")
+    check("same securities" in curve.data[0].name and "10Y*" in curve.layout.xaxis.ticktext[i],
+          "visible roll legend and tick")
+    check(any("10Y (+2.3 bp)" in a.text and ROLL_COLOR in a.text for a in curve.layout.annotations),
+          "static roll footnote")
+    check(all(x in curve.data[1].customdata[i] for x in (old.cusip, new.cusip, "Transition", "Roll effect")),
+          "hover detail")
+    check(any(sh.line.color == ROLL_COLOR and sh.x0 == (transition-after["bounds"][0]).total_seconds()/60
+              for sh in lines.layout.shapes), "verified intraday marker position")
+    check(not any("roll" in a.text.lower() for f in (figure_curve(before, "mock", 800),
+              figure_intraday(before, "mock", 800)) for a in f.layout.annotations), "clean non-roll day")
+
+    overrides = {(t, late.isoformat()): r["current"]["cusip"] for t, r in after["benchmarks"].items()
+                 if r["roll_status"] == "roll"}
+    untimed = figure_intraday(scenario("17:00", overrides), "mock", 800)
+    check(not any(sh.line.color == ROLL_COLOR and sh.line.dash == "dash" for sh in untimed.layout.shapes) and
+          any("Roll time unavailable" in a.text for a in untimed.layout.annotations), "unknown transition")
+    ids = {"10Y": new.cusip}
+    before_coverage = session("treasury", d-7*DAY, "mock")
+    check(synthetic_ticks(before_coverage, securities=ids).empty, "no pre-coverage WI history")
+    raw = synthetic_ticks(after["cur"], securities=ids)
+    rejects(lambda: normalize_ticks(raw.assign(source_ticker=old.cusip), after["cur"],
+                                    cutoff, "mock", securities=ids))
+    ticks = normalize_ticks(raw[raw.timestamp >= transition], after["cur"], cutoff, "mock", securities=ids)
+    gap = intraday_changes(ticks, after["prior"], *after["bounds"], 5, 5)
+    check(gap.loc[gap.index < transition, "10Y"].isna().all() and
+          gap.loc[transition:, "10Y"].notna().all(), "no pre-transition extrapolation")
+    after["prior"].pop("10Y")
+    after["benchmarks"]["10Y"] = benchmark_comparison(old, new, 4., None, 4.05, start, late)
+    missing = figure_curve(after, "mock", 800)
+    check(np.isnan(missing.data[0].y[i]) and np.isnan(missing.data[-1].y[i]) and
+          any("10Y (unavailable)" in a.text for a in missing.layout.annotations),
+          "missing when-issued comparison and effect")
+
+
 def run_self_tests() -> str:
     """Run inside BQuant or plain Python. No network, BQL or display required."""
     count = 0
@@ -1728,7 +2228,8 @@ def run_self_tests() -> str:
     proxy = synthetic_ticks(s, proxy=True)
     rejects(lambda: ticks(proxy), PermissionError)
     p = normalize_ticks(proxy, s, after, "mock", True)
-    benchmark = resolve_historical_benchmark("2Y", d-DAY, "mock", True)
+    benchmark = resolve_historical_benchmark(
+        "2Y", d-DAY, clock(d-DAY, "17:00"), mode="mock", as_of=after).cusip
     check(p.iloc[0].source_ticker != benchmark, "dated benchmark")
     check(compatible(p.iloc[0], dict(p.iloc[0], source_ticker=benchmark)) == "Benchmark roll",
           "roll cannot enter P&L")
@@ -1872,6 +2373,7 @@ def run_self_tests() -> str:
     chart = figure_cross(assets, d, "mock", 800)
     check(chart.data[0].cells.values[2][0] == "Missing" and chart.data[1].x[-1] is None,
           "missing asset and sector labels")
+    test_benchmark_rolls(check, rejects)
     return f"{count} synthetic checks passed"
 
 
