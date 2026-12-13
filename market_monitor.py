@@ -819,6 +819,34 @@ def session_label(s: Session, at: datetime) -> str:
             (" (early)" if s.early and s.close == at else ""))
 
 
+def curve_label_shifts(lines: np.ndarray, i: int, bar: float, height: int,
+                       spacing: float) -> tuple[float, float]:
+    """Place both labels in screen pixels, accounting for nearby sloping segments."""
+    # Measure from the plot bottom. Reserve half the text width on either side
+    # of each marker so a steep segment cannot cut through a number.
+    centers = np.arange(10, height-9)
+    clear = np.ones(len(centers), dtype=bool)
+    for line in lines:
+        edges = line[i] + (line[max(i-1, 0):i+2] - line[i]) * (19 / spacing)
+        clear &= (centers < edges.min()-10) | (centers > edges.max()+10)
+    centers = centers[clear]
+    rate = lines[0, i]
+    outward = 1 if bar >= height/2 else -1
+    # Prefer the yield above its marker and the change just outside the bar.
+    # Let either label switch sides when the endpoints approach each other.
+    def cost(origin, side, offset, flip_penalty):
+        delta = (centers-origin)*side
+        return np.abs(np.abs(delta)-offset) + flip_penalty*(delta < 0)
+
+    on_bar = (centers > min(height/2, bar)-8) & (centers < max(height/2, bar)+8)
+    rate_cost = cost(rate, 1, 14, 5) + 8*on_bar
+    score = rate_cost[:, None] + cost(bar, outward, 12, 12)[None, :]
+    score[:, np.abs(centers-bar) < 10] = np.inf
+    score[np.abs(centers[:, None]-centers) < 19] = np.inf
+    y, b = np.unravel_index(score.argmin(), score.shape)
+    return float(centers[y]-rate), float(centers[b]-bar)
+
+
 def figure_curve(data: dict, mode: str, width: int) -> go.Figure:
     fig = make_subplots(specs=[[{"secondary_y": True}]])
     style(fig, 0, data["day"], mode, width, snapshot_title(data), "  ·  ".join(data["notes"]))
@@ -828,36 +856,46 @@ def figure_curve(data: dict, mode: str, width: int) -> go.Figure:
                      for key in ("current", "prior")]
     changes = bp(latest, prior)
     lo, hi = min(latest.min(), prior.min()), max(latest.max(), prior.max())
-    span = max(hi-lo, .12)
-    cap = max(1., abs(changes).max()*1.62)
-    # Disjoint domains keep rate and bar labels clear even on inverted curves.
-    fig.update_layout(xaxis=dict(domain=[0, 1], type="category", anchor="free", position=0,
+    margin = fig.layout.margin
+    height = fig.layout.height - margin.t - margin.b
+    spacing = (width - margin.l - margin.r) / len(TENORS)
+    # Independent scales on the same canvas, with room for the outermost labels.
+    mid = (lo+hi)/2
+    half = max(hi-lo, .04)/2 * height/(height-54)
+    cap = max(.5, np.max(np.abs(changes)) * height/(height-54))
+    fig.update_layout(xaxis=dict(domain=[0, 1], type="category",
                                  categoryorder="array", categoryarray=list(TENORS),
                                  tickfont=dict(size=12, color=NAVY), range=[-.5, 6.5]),
-                      yaxis=dict(domain=[.51, 1], range=[lo-.21*span, hi+.29*span],
-                                 nticks=5, tickformat=".2f", ticksuffix="%"),
-                      yaxis2=dict(overlaying=None, domain=[0, .465], side="right",
+                      yaxis=dict(range=[mid-half, mid+half], nticks=6,
+                                 tickformat=".2f", ticksuffix="%"),
+                      yaxis2=dict(overlaying="y", side="right",
                                   range=[-cap, cap], showgrid=False, ticksuffix=" bp",
-                                  nticks=4, zeroline=True, zerolinecolor=COLORS["zero_line"],
-                                  zerolinewidth=1))
+                                  nticks=6, zeroline=False))
+    fig.add_shape(type="line", xref="paper", x0=0, x1=.985, yref="y2", y0=0, y1=0,
+                  layer="below", line=dict(color=COLORS["zero_line"], width=1, dash="dash"))
     for y, s, at, current in [(prior, data["prev"], data["baseline"], False),
                               (latest, data["cur"], data["end"], True)]:
         fig.add_trace(go.Scatter(
             x=TENORS, y=y, name=session_label(s, at), mode="lines+markers" if current else "lines",
             marker=dict(size=6, color=NAVY), legendrank=1 if current else 2,
+            zorder=2 if current else 1,
             line=dict(color=NAVY if current else COLORS["previous"], width=2 if current else 1.4,
                       dash="solid" if current else "dash", shape="linear"),
             hovertemplate="%{x}   %{y:.3f}%<extra>%{fullData.name}</extra>"), secondary_y=False)
     fig.add_trace(go.Bar(x=TENORS, y=changes, width=.44, name="1D change (bp)",
-                         marker_color=[direction(round(v, 1)) for v in changes], showlegend=False,
+                         opacity=.66, zorder=0, marker_color=[direction(v) for v in changes],
+                         showlegend=False,
                          hovertemplate="%{x}   %{y:+.1f} bp<extra></extra>"), secondary_y=True)
+    lines = (1 + (np.array([latest, prior])-mid)/half) * height/2
     for i, v in enumerate(changes):
-        fig.add_annotation(x=TENORS[i], y=max(latest[i], prior[i]), text=f"<b>{latest[i]:.3f}</b>",
-                           yshift=13, showarrow=False, font=dict(size=12, color=NAVY),
-                           bgcolor=WHITE, borderpad=1)
+        bar = (1 + v/cap) * height/2
+        dy, db = curve_label_shifts(lines, i, bar, height, spacing)
+        fig.add_annotation(x=TENORS[i], y=latest[i], text=f"<b>{latest[i]:.3f}</b>",
+                           yshift=dy, showarrow=False, font=dict(size=12, color=NAVY),
+                           bgcolor="rgba(255,255,255,.88)", borderpad=0)
         fig.add_annotation(x=TENORS[i], y=v, yref="y2", text=signed(v),
-                           yshift=11 if v >= 0 else -11, showarrow=False,
-                           font=dict(color=direction(round(v, 1), True), size=12))
+                           yshift=db, showarrow=False, bgcolor="rgba(255,255,255,.88)", borderpad=0,
+                           font=dict(color=direction(v, True), size=12))
     note(fig, 1, 1, "Yield (%)   /   1D change (bp)", 0, 18, 11, GREY, "right")
     return fig
 
