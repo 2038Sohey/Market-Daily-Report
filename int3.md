@@ -1,4 +1,3 @@
-
 Tenor	2Y	5Y	10Y	30Y	Zero	Section	Lower Bound	Upper Bound
 Previous CLS	=XLOOKUP(ROUND((Intraday!$B$9-Intraday!$B$10)*1440,0),IFERROR(ROUND(Raw!$A$3:$A$3000*1440,0),-1),IF(ISNUMBER(Raw!$B$3:$B$3000),Raw!$B$3:$B$3000,NA()),NA(),0)	=XLOOKUP(ROUND((Intraday!$B$9-Intraday!$B$10)*1440,0),IFERROR(ROUND(Raw!$D$3:$D$3000*1440,0),-1),IF(ISNUMBER(Raw!$E$3:$E$3000),Raw!$E$3:$E$3000,NA()),NA(),0)	=XLOOKUP(ROUND((Intraday!$B$9-Intraday!$B$10)*1440,0),IFERROR(ROUND(Raw!$G$3:$G$3000*1440,0),-1),IF(ISNUMBER(Raw!$H$3:$H$3000),Raw!$H$3:$H$3000,NA()),NA(),0)	=XLOOKUP(ROUND((Intraday!$B$9-Intraday!$B$10)*1440,0),IFERROR(ROUND(Raw!$J$3:$J$3000*1440,0),-1),IF(ISNUMBER(Raw!$K$3:$K$3000),Raw!$K$3:$K$3000,NA()),NA(),0)		Bounds	=IFERROR(MIN(-1,FLOOR.MATH(AGGREGATE(15,6,B6:E3001,1),1)),-1)	=IFERROR(MAX(1,CEILING.MATH(AGGREGATE(14,6,B6:E3001,1),1)),1)
 Change (bp)
@@ -18,8 +17,8 @@ Time (ET)	2Y	5Y	10Y	30Y	Zero	Session	LDN Time	LDN Y		NY Time	NY Y
 							Chart End	=TEXT(Intraday!$B$8,"yyyy/mm/dd hh:mm")
 							Previous CLS	=TEXT(Intraday!$B$9,"yyyy/mm/dd hh:mm")
 							Lookup Start	=TEXT(Intraday!$B$7-Intraday!$B$10,"yyyy/mm/dd hh:mm")
-							Raw First	=IF(COUNT(Raw!A3:A3000)>0,TEXT(MIN(Raw!A3:A3000),"yyyy/mm/dd hh:mm"),"No Data")	=IF(COUNT(Raw!D3:D3000)>0,TEXT(MIN(Raw!D3:D3000),"yyyy/mm/dd hh:mm"),"No Data")	=IF(COUNT(Raw!G3:G3000)>0,TEXT(MIN(Raw!G3:G3000),"yyyy/mm/dd hh:mm"),"No Data")	=IF(COUNT(Raw!J3:J3000)>0,TEXT(MIN(Raw!J3:J3000),"yyyy/mm/dd hh:mm"),"No Data")
-							Raw Last	=IF(COUNT(Raw!A3:A3000)>0,TEXT(MAX(Raw!A3:A3000),"yyyy/mm/dd hh:mm"),"No Data")	=IF(COUNT(Raw!D3:D3000)>0,TEXT(MAX(Raw!D3:D3000),"yyyy/mm/dd hh:mm"),"No Data")	=IF(COUNT(Raw!G3:G3000)>0,TEXT(MAX(Raw!G3:G3000),"yyyy/mm/dd hh:mm"),"No Data")	=IF(COUNT(Raw!J3:J3000)>0,TEXT(MAX(Raw!J3:J3000),"yyyy/mm/dd hh:mm"),"No Data")
+							Raw First	=IFERROR(IF(COUNT(Raw!A3:A3000)>0,TEXT(MIN(Raw!A3:A3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")	=IFERROR(IF(COUNT(Raw!D3:D3000)>0,TEXT(MIN(Raw!D3:D3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")	=IFERROR(IF(COUNT(Raw!G3:G3000)>0,TEXT(MIN(Raw!G3:G3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")	=IFERROR(IF(COUNT(Raw!J3:J3000)>0,TEXT(MIN(Raw!J3:J3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")
+							Raw Last	=IFERROR(IF(COUNT(Raw!A3:A3000)>0,TEXT(MAX(Raw!A3:A3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")	=IFERROR(IF(COUNT(Raw!D3:D3000)>0,TEXT(MAX(Raw!D3:D3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")	=IFERROR(IF(COUNT(Raw!G3:G3000)>0,TEXT(MAX(Raw!G3:G3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")	=IFERROR(IF(COUNT(Raw!J3:J3000)>0,TEXT(MAX(Raw!J3:J3000),"yyyy/mm/dd hh:mm"),"No Data"),"No Data")
 							Raw Count	=COUNT(Raw!A3:A3000)	=COUNT(Raw!D3:D3000)	=COUNT(Raw!G3:G3000)	=COUNT(Raw!J3:J3000)
 							Valid Changes	=COUNT(B6#)	=COUNT(C6#)	=COUNT(D6#)	=COUNT(E6#)
 							Missing Changes	=ROWS(A6#)-COUNT(B6#)	=ROWS(A6#)-COUNT(C6#)	=ROWS(A6#)-COUNT(D6#)	=ROWS(A6#)-COUNT(E6#)
