@@ -1,0 +1,126 @@
+import bqapi
+import pandas as pd
+
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+RAW_INTRADAY = {}
+INTRADAY_ERRORS = {}
+
+def check_state(s):
+    state = s.is_open
+    return state() if callable(state) else state
+
+# T48: Fresh session
+
+print("===== T48: FRESH SESSION =====")
+
+fresh_session = None
+reference_ok = False
+
+try:
+    fresh_session = bqapi.Session()
+
+    print("Session created")
+    print("Initial state:", check_state(fresh_session))
+
+    # Do not skip the request even if is_open=False.
+    # Session initialization is asynchronous.
+
+    response = fresh_session.send_request(
+        service="//blp/refdata",
+        request_name="ReferenceDataRequest",
+        request_data={
+            "securities": ["SPX Index"],
+            "fields": ["PX_LAST"]
+        }
+    )
+
+    RAW_INTRADAY["REFERENCE"] = response
+
+    print("Response type:", type(response).__name__)
+    print("Session state:", check_state(fresh_session))
+
+    reference_ok = bool(check_state(fresh_session))
+
+except Exception as e:
+    INTRADAY_ERRORS["SESSION"] = str(e)
+    print("ERROR:", type(e).__name__)
+
+
+# T49: Intraday Bar
+
+print("\n===== T49: INTRADAY BAR =====")
+
+NY = ZoneInfo("America/New_York")
+
+start = datetime(
+    2026, 12, 11, 14, 30, tzinfo=NY
+).astimezone(timezone.utc)
+
+end = datetime(
+    2026, 12, 11, 15, 0, tzinfo=NY
+).astimezone(timezone.utc)
+
+tests = [
+    ("SPX", "SPX Index", "TRADE"),
+    ("USGG10", "USGG10YR Index", "TRADE"),
+    ("GT10", "GT10 Govt", "TRADE")
+]
+
+fixed = globals().get("FIXED")
+
+if fixed:
+    tests.extend([
+        ("FIXED_BID", fixed, "BID"),
+        ("FIXED_ASK", fixed, "ASK")
+    ])
+
+if reference_ok:
+
+    for label, ticker, event in tests:
+
+        try:
+            r = fresh_session.send_request(
+                service="//blp/refdata",
+                request_name="IntradayBarRequest",
+                request_data={
+                    "security": ticker,
+                    "eventType": event,
+                    "interval": 5,
+                    "startDateTime": start.strftime(
+                        "%Y-%m-%dT%H:%M:%S"
+                    ),
+                    "endDateTime": end.strftime(
+                        "%Y-%m-%dT%H:%M:%S"
+                    )
+                }
+            )
+
+            RAW_INTRADAY[label] = r
+
+            print(
+                label,
+                "RESPONSE RECEIVED",
+                type(r).__name__
+            )
+
+            if isinstance(r, (list, tuple)):
+                print("Message count:", len(r))
+
+            if isinstance(r, pd.DataFrame):
+                print("Shape:", r.shape)
+                print("Columns:", r.columns.tolist())
+
+        except Exception as e:
+            INTRADAY_ERRORS[label] = str(e)
+            print(label, type(e).__name__)
+
+else:
+    print("SKIPPED: Session unavailable")
+
+print("\n===== SUMMARY =====")
+print("Reference request completed:", reference_ok)
+print("Responses:", list(RAW_INTRADAY))
+print("Errors:", list(INTRADAY_ERRORS))
+print("===== COMPLETE =====")
