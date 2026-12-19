@@ -105,7 +105,7 @@ CROSS = {
     "MOVE": Instrument("rates", "pt", 2, 79),
     "DXY": Instrument("fx", "%", 2, 101),
     "USDJPY": Instrument("fx", "%", 2, 153),
-    "Bitcoin": Instrument("crypto", "%", 2, 80000),
+    "XBTUSD": Instrument("crypto", "%", 2, 80000),
     "WTI": Instrument("oil", "%", 2, 64),
     "Gold": Instrument("metal", "%", 2, 3910),
     "CDX IG": Instrument("credit", "bp", 1, 56),
@@ -119,7 +119,7 @@ MOCK_SECTOR_WEIGHTS = (33, 10, 10, 14, 8, 2, 10, 2, 6, 2, 3)
 # Scheduling clocks only. No implied publication or settlement timestamp.
 MARKET_CLOSE_ET = {
     "treasury": "17:00", "equity": "16:00", "vol": "16:15", "rates": "17:00",
-    "crypto": "17:00",  # provisional reporting gate only, no assumed XBTC fixing
+    "crypto": "17:00",  # provisional reporting gate only, no assumed XBTUSD fixing
     "fx": "17:00", "oil": "14:30", "metal": "13:30", "credit": "16:00",
 }
 CALENDAR_CODES = {
@@ -160,7 +160,7 @@ CROSS_ASSET_TICKERS = {
     "MOVE": "MOVE Index",
     "DXY": "DXY Index",
     "USDJPY": "USDJPY Curncy",
-    "Bitcoin": "XBTC Curncy",
+    "XBTUSD": "XBTUSD Curncy",
     "WTI": "CL1 Comdty",
     "Gold": "XAU Curncy",
     "CDX IG": "CDX IG CDSI GEN 5Y Corp",
@@ -233,6 +233,7 @@ CLOSE_TYPES = dict(equity="official close", vol="index publication",
 HEIGHTS = (356, 398)
 MARGINS = [(56, 50, 69, 52), (16, 16, 68, 37)]
 FONT_SIZE = 12
+BAR_OPACITY = 0.68
 COLORS = dict(background="#FFFFFF", primary="#243447", current="#183A5A",
               previous="#B8BFC7", positive="#16835D", negative="#C64E52",
               neutral="#A5ADB5", grid="#E8EBEF", secondary_text="#59636D")
@@ -576,7 +577,7 @@ def mapping_status(name: str, ticker, mapping: dict) -> str:
     if ((name in SECTORS or name in {"SPX", "NDX", "RTY", "VIX", "MOVE", "DXY"})
             and not ticker.lower().endswith(" index")):
         return "Check index"
-    if name in {"USDJPY", "Bitcoin"} and not ticker.lower().endswith(" curncy"):
+    if name in {"USDJPY", "XBTUSD"} and not ticker.lower().endswith(" curncy"):
         return "Check ID"
     if name in {"CDX IG", "CDX HY"} and not ticker.lower().endswith(" corp"):
         return "Check CDX ID"
@@ -1248,7 +1249,7 @@ help(bq.data.yield_)
 
 Compare returned DATE and currency against Bloomberg. Check the NY close,
 0d before and after publication, revisions, holidays and early closes.
-Confirm USGG quotation units before setting USGG_YIELD_UNIT. Verify XBTC identity,
+Confirm USGG quotation units before setting USGG_YIELD_UNIT. Verify XBTUSD identity,
 daily cutoff and weekend coverage, sector price indices, spot gold and CL1 rolls.
 Reconcile CREDIT_UNITS with the IG spread and HY price series and check rolls.
 For individual marks confirm historical mapping intervals, WI coverage,
@@ -1692,7 +1693,7 @@ def curve_figure(data, day, mode, width, convention, *, native=False):
                      overlaying="y", side="right", secondary_y=True)
     fig.add_shape(type="line", xref="paper", yref="y2", x0=0, x1=1, y0=0, y1=0,
                   line=dict(color=GREY, dash="dash", width=1), layer="below")
-    fig.add_trace(go.Bar(x=xs, y=moves, width=.48, opacity=.68, zorder=0,
+    fig.add_trace(go.Bar(x=xs, y=moves, width=.48, opacity=BAR_OPACITY, zorder=0,
                          marker_color=[direction(v) for v in moves], name="Change" if native else "Change (bp)",
                          showlegend=False, hoverinfo="skip"), secondary_y=True)
     for i in (1, 0):
@@ -1786,14 +1787,14 @@ def cross_figure(values, day, mode, width):
         note(fig, .51, y, SHORT_NAMES[k], size=12, color=NAVY)
         note(fig, 1, y, signed(v, 2)+"%" if v is not None else "N/A",
              size=12, anchor="right", color=direction(v))
-    fig.add_trace(go.Bar(x=changes, y=ys, orientation="h", width=.043, name="Sectors",
+    fig.add_trace(go.Bar(x=changes, y=ys, orientation="h", width=.043, opacity=BAR_OPACITY, name="Sectors",
                          marker_color=[direction(v) for v in changes], hoverinfo="skip"))
     fig.add_shape(type="line", xref="x", x0=0, x1=0, y0=0, y1=1,
                   line=dict(color=COLORS["neutral"], width=1))
     if spx is not None:
         fig.add_shape(type="line", xref="x", x0=spx, x1=spx, y0=0, y1=1,
                       line=dict(color=GREY, width=1.3, dash="dash"))
-    for i in (0, 3, 5, 7, 8, 10):
+    for i in (0, 3, 5, 8, 10):
         fig.add_shape(type="line", xref="paper", x0=0, x1=.465, y0=1-i/12, y1=1-i/12,
                       line=dict(color=GRID, width=1))
     missing = sum(v["change"] is None for v in values.values())
@@ -1806,7 +1807,7 @@ def cross_figure(values, day, mode, width):
 
 def _sessions(now, report_date, calendars):
     """Schedule by New York clocks, never infer holidays from missing observations."""
-    provisional = {"crypto"}  # XBTC daily cutoff is not attested
+    provisional = {"crypto"}  # XBTUSD daily cutoff is not attested
 
     def trading(market, d):
         try:
@@ -2240,7 +2241,7 @@ def run_self_tests():
         direction(-1) == COLORS["negative"],
         direction(1) == COLORS["positive"],
         direction(None) == direction(0) == COLORS["neutral"],
-        "Bitcoin" in cross.layout.meta["assets"],
+        "XBTUSD" in cross.layout.meta["assets"],
     ]
     if not all(checks):
         raise AssertionError([i for i, value in enumerate(checks, 1) if not value])
