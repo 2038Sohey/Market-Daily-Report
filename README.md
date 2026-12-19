@@ -7,7 +7,7 @@ BQuant Desktop で米国債カーブ、Cross Asset 表、S&P 500 セクター別
 ノートブックと同じフォルダーに本体を置き、カーネル起動時とファイル更新後に次のセルを実行します。
 
 ```python
-%run market_monitor2.py
+%run market_monitor.py
 ```
 
 次のセルをメインパネルとして保存してください。これは、現在のCT銘柄を固定し、BVN3で比較する設定です。Bloombergで利回りの返値が 4.25 なら 4.25% を意味することを確認した場合の例です。
