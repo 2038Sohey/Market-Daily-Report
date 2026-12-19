@@ -1,6 +1,6 @@
 # Morning Monitor 操作マニュアル
 
-BQuant Desktop で米国債カーブ、Cross Asset 表、S&P 500 セクター別騰落率を表示し、メール用の PNG を保存します。実行に必要なファイルは `market_monitor2.py` だけです。このマニュアルはノートブックに読み込む必要はありません。
+BQuant Desktop で米国債カーブ、Cross Asset 表、S&P 500 セクター別騰落率を表示し、メール用の PNG を保存します。実行に必要なファイルは `market_monitor.py` だけです。このマニュアルはノートブックに読み込む必要はありません。
 
 ## 1. 毎朝の操作
 
@@ -88,7 +88,7 @@ figures = main(
 
 変化なしと欠損はグレーです。欠損時は N/A と表示します。
 
-**Bitcoin** は指定銘柄 `XBTC Curncy` の日次値を前暦日と比較します。月曜は日曜比です。日曜の観測がない場合は金曜に戻さず、前日比を N/A にします。米国市場のレポート日を基準とし、週末に暗号資産だけのレポートは生成しません。17時ETは当日値の表示を開始する暫定設定です。実際の締め時刻、通貨、週末の配信有無はBQuantで確認してください。
+**Bitcoin** は指定銘柄 `XBTUSD Curncy` の日次値を前暦日と比較します。月曜は日曜比です。日曜の観測がない場合は金曜に戻さず、前日比を N/A にします。米国市場のレポート日を基準とし、週末に暗号資産だけのレポートは生成しません。17時ETは当日値の表示を開始する暫定設定です。実際の締め時刻、通貨、週末の配信有無はBQuantで確認してください。
 
 **CDX** はどちらも単純差です。設定は `CREDIT_UNITS` にあります。IGは `CDX IG CDSI GEN 5Y Corp` をbp建てとして扱います。入力が百分率なら `"percent"`、小数なら `"decimal"` とし、bpに換算します。HYは `CDX HY CDSI GEN 5Y PRC Corp` を価格建ての `"price_points"` として扱います。HYもスプレッドで出すには、スプレッド系列の識別子と単位を確認し、銘柄と計算設定の両方を変更する必要があります。WTIやCDXの汎用系列ではロールの影響を含むことがあります。
 
@@ -116,7 +116,7 @@ curve, cross = figures
 print(curve.layout.meta["report_date"])
 print(curve.layout.meta.get("coverage"))  # current_ct の年限別取得状況
 print(cross.layout.meta["issues"])
-for name in ("Bitcoin", "CDX IG", "CDX HY"):
+for name in ("XBTUSD", "CDX IG", "CDX HY"):
     item = cross.layout.meta["assets"][name]
     print(name, item["validation_status"], item["unit"])
 ```
@@ -131,7 +131,7 @@ for name in ("Bitcoin", "CDX IG", "CDX HY"):
 ```python
 import bql
 bq = bql.Service()
-names = ("Bitcoin", "CDX IG", "CDX HY")
+names = ("XBTUSD", "CDX IG", "CDX HY")
 tickers = {k: BLOOMBERG_TICKERS[k] for k in names}
 display(validate_tickers(bq, candidates=tickers))
 ```
